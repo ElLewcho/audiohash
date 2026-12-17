@@ -4,17 +4,33 @@ This needs nightly Rust and cargo-fuzz:
 
 ```sh
 cargo install cargo-fuzz
-cargo +nightly fuzz run hash
 ```
 
-It's worth seeding the corpus with real files first, a few of each format:
+There are two targets. `hash` throws bytes at every mode, and `parse` throws strings at the hash parser.
+
+Seed the corpus first. From the repo root, this writes a valid file of every format into `fuzz/corpus/hash`, and a few real files from your own library help too:
 
 ```sh
-mkdir -p corpus/hash
-cp ~/Music/some-album/*.flac corpus/hash/
-cargo +nightly fuzz run hash corpus/hash
+cargo test --test robustness -- --ignored write_fuzz_seeds
+cp ~/Music/some-album/*.flac fuzz/corpus/hash/
 ```
 
-There's also a mutation fuzzer that runs on stable as a normal test, in
-`tests/robustness.rs`. It runs a short pass with every `cargo test`, and a
-long one with `AUDIOHASH_FUZZ_ITERS=200000 cargo test --release --test robustness`.
+Then, from `fuzz/`:
+
+```sh
+cargo +nightly fuzz run -O hash corpus/hash -- -max_len=65536 -timeout=10 -malloc_limit_mb=256
+```
+
+Use `-O` so the profile in `Cargo.toml` sets the checks. Overflow checks are on for everything apart from the alac crate, which overflows on corrupt packets in a way that's harmless in a release build.
+
+`-timeout` turns anything slow into a reported hang, and `-malloc_limit_mb` turns any single big allocation into a crash, so small files that cost a lot of time or memory get caught as well as panics.
+
+On Windows the AddressSanitizer runtime DLL has to be on `PATH`. It comes with Visual Studio's C++ tools, in `VC\Tools\MSVC\<version>\bin\Hostx64\x64`.
+
+To check everything the fuzzer has found against a normal debug build:
+
+```sh
+cargo test --test robustness -- --ignored replay_fuzz_corpus --nocapture
+```
+
+There's also a mutation fuzzer that runs on stable as a normal test, in `tests/robustness.rs`. It runs a short pass with every `cargo test`, and a long one with `AUDIOHASH_FUZZ_ITERS=200000 cargo test --release --test robustness`.

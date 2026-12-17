@@ -270,3 +270,52 @@ fn mutated_files_never_panic_or_hang() {
         panic!("panicked on {}: {msg}", current.lock().unwrap());
     }
 }
+
+/// Write every fixture out as a seed for cargo-fuzz:
+/// `cargo test --test robustness -- --ignored write_fuzz_seeds`
+#[test]
+#[ignore = "writes files into fuzz/corpus"]
+fn write_fuzz_seeds() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/hash");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in fixtures() {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+/// Run everything the fuzzer has saved through a normal debug build, and
+/// list any input that tripped the panic guard:
+/// `cargo test --test robustness -- --ignored replay_fuzz_corpus --nocapture`
+#[test]
+#[ignore = "needs a fuzz corpus in fuzz/corpus/hash"]
+fn replay_fuzz_corpus() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/hash");
+    let mut tripped = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut count = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        count += 1;
+        for mode in [Mode::Stream, Mode::Pcm] {
+            if let Err(audiohash::Error::Malformed(m)) =
+                audiohash::hash_bytes(&bytes, Options::new().mode(mode))
+            {
+                if m.contains("bug in audiohash") || m.contains("gave up") {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    tripped
+                        .entry(m)
+                        .or_default()
+                        .push(format!("{name} ({mode})"));
+                }
+            }
+        }
+    }
+    eprintln!("replayed {count} inputs");
+    for (msg, inputs) in &tripped {
+        eprintln!(
+            "{} inputs: {msg}\n  e.g. {}",
+            inputs.len(),
+            inputs[..inputs.len().min(3)].join(", ")
+        );
+    }
+}

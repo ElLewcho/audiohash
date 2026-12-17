@@ -67,4 +67,4 @@ jobs:
         with:
           workspaces: fuzz
       - run: cargo install cargo-fuzz --locked
-      - run: cargo fuzz run hash -- -max_total_time=120
+      - run: cargo fuzz run -O hash -- -max_total_time=120

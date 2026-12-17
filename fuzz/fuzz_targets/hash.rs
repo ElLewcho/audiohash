@@ -1,7 +1,7 @@
 //! Throw any bytes at every mode. A hash or an error is fine; a panic, a
 //! hang or a huge allocation isn't.
 //!
-//! cargo +nightly fuzz run hash
+//! cargo +nightly fuzz run -O hash
 
 #![no_main]
 

@@ -21,3 +21,23 @@ path = "fuzz_targets/hash.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+# Build with `cargo fuzz run -O` so these settings decide the checks, not
+# cargo-fuzz's blanket -Cdebug-assertions.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+# The alac crate overflows on corrupt LPC parameters (a shift of 0). In a
+# release build that wraps and gives garbage samples from a broken packet,
+# which is fine; with overflow checks it panics and stops every fuzzer. Check
+# overflow everywhere else.
+[profile.release.package.alac]
+overflow-checks = false
