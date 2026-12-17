@@ -89,7 +89,11 @@ PCM mode only does lossless audio. Lossy decoders don't agree with each other do
 
 ## What changes the hash
 
-Stream mode should ignore everything a tagger or a library manager does, and catch anything that changes what you hear. Each row here has a test.
+Stream mode hashes what's in the audio stream: the encoded audio, the format details a decoder needs, and the trims a decoder applies itself, like LAME's encoder delay and padding, Opus pre-skip and output gain, and MP4 edit lists.
+
+It skips everything stored as a tag, even tags a player can act on. ReplayGain, R128 and iTunes' `iTunSMPB` gapless tag can all change playback in players that read them, but they're still tags, so retagging a file never changes its hash. The ReplayGain fields inside LAME's header get skipped the same way, since only its delay and padding count. If you need to know whether two files will sound the same in a particular player, check those tags as well.
+
+Each row here has a test.
 
 | Change | Stream hash |
 |---|---|
@@ -105,9 +109,9 @@ Stream mode should ignore everything a tagger or a library manager does, and cat
 | Any encoded audio byte changed | different |
 | Sample rate, channel count or bit depth changed | different |
 
-ReplayGain tags only tell a player what to do, so they don't count. MP3Gain in its default mode rewrites the gain in every frame, so that changes the audio. The undo record it leaves is only an APE tag.
+ReplayGain tags change the volume in players that read them, but they sit outside the audio, so they don't count. MP3Gain in its default mode rewrites the gain in every frame, so that changes the audio itself. The undo record it leaves is only an APE tag.
 
-iTunes also writes gapless info into an `iTunSMPB` tag. It's a tag, so it doesn't count, but the edit list does.
+iTunes also writes gapless info into an `iTunSMPB` tag, and players that read it trim the track by it. It's still a tag, so it doesn't count. The MP4 edit list is part of the file's structure, so that does.
 
 ## Hashes you can store
 
@@ -115,7 +119,7 @@ Hashes are meant to live in a database, so they need to stay put. Every one star
 
 - Stream mode hashes a label (`audiohash/1/stream/<format>`), then each piece that matters with its length in front, so two pieces can't run into each other.
 - PCM mode boils everything down to the sample rate, channel count, real bit depth, whether the samples are integers or floats, then the samples. Integers go in as right-justified little-endian `i32`, and floats as their own bits. That's why a 20-bit recording in 24-bit WAV slots matches the same recording as a 20-bit FLAC. Bit depth and sample rate count as part of the audio, so a 16-bit and a 24-bit copy won't match.
-- An MP3's header frame only counts through LAME's encoder delay and padding, because those change what a gapless player outputs. I only read those from a real LAME tag (LAME 3.90 or later, or FFmpeg's `Lavf`/`Lavc`), and only on Layer III.
+- An MP3's header frame only counts through LAME's encoder delay and padding, because those change what a gapless player outputs. I only read those from a real LAME header (LAME 3.90 or later, or FFmpeg's `Lavf`/`Lavc`), and only on Layer III. That header lives inside the first MP3 frame, so it's part of the stream and not an ID3 tag.
 
 BLAKE3 is the default because it's quick. SHA-256 is there for when something else needs to check the hash.
 

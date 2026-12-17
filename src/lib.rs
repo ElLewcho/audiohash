@@ -23,11 +23,13 @@
 //! and more). Files get read in fixed-size chunks, so memory use stays flat
 //! however big the file is.
 //!
-//! Stream mode skips tags, artwork, padding and anything else a tagger or
-//! library manager rewrites. It keeps the encoded audio and the format details
-//! a decoder needs, and it keeps gapless trims too: LAME's encoder delay and
-//! padding, Opus pre-skip and output gain, and MP4 edit lists all change what
-//! you hear, so they all count.
+//! Stream mode hashes what's in the audio stream: the encoded audio, the format
+//! details a decoder needs, and the trims a decoder applies itself (LAME's
+//! encoder delay and padding, Opus pre-skip and output gain, MP4 edit lists).
+//! It skips tags, artwork and padding. That includes tags a player can act on,
+//! like ReplayGain (including the fields in LAME's header), R128 and iTunes'
+//! `iTunSMPB` gapless tag, so two files with the same stream hash can still
+//! play back differently in a player that reads those tags.
 //!
 //! Hashes are meant to be stored. They print as `ah1:<mode>:<algorithm>:<hex>`
 //! and parse back with [`str::parse`], and with the `serde` feature they
