@@ -9,8 +9,16 @@
 //! - the edit list, which is where MP4 keeps gapless start and end trimming,
 //!   converted to the track's own timescale so a remux that changes the movie
 //!   timescale doesn't count;
+//! - the sample durations from `stts`, as runs, because that's the timeline
+//!   the edit list is measured on;
 //! - the size of every sample (run-length coded) and the sample bytes, read
 //!   through the sample tables in decode order.
+//!
+//! A track is audio if its handler is `soun` or its sample entry is an audio
+//! codec. Players go by the sample entry, so a `meta` track holding AAC still
+//! gets played by some of them. Anything players could read two ways, like a
+//! second sample description, a second `esds` or two chunks sharing bytes, is
+//! `Malformed`: I'd rather refuse the file than hash one reading of it.
 //!
 //! Bitrate fields, buffer sizes, vendor codes and `btrt` boxes are muxer
 //! bookkeeping and don't count. Neither does iTunes' `iTunSMPB`: it's a tag,
@@ -134,10 +142,27 @@ struct Edit {
 
 struct Track {
     timescale: u32,
-    duration: u64,
     edits: Vec<Edit>,
+    /// `stts` as `(count, delta)` runs, see [`timing`].
+    timing: Vec<(u64, u32)>,
     entry: Atom,
     stbl: Atom,
+}
+
+/// Sample entries that hold audio. A track with one of these is audio
+/// whatever its handler says.
+const AUDIO_ENTRIES: &[&[u8; 4]] = &[
+    b"mp4a", b"alac", b"fLaC", b"Opus", b".mp3", b"ac-3", b"ec-3", b"ac-4", b"lpcm", b"sowt",
+    b"twos", b"raw ", b"NONE", b"in24", b"in32", b"fl32", b"fl64", b"ulaw", b"alaw", b"ima4",
+    b"samr", b"sawb", b"mha1", b"mhm1", b"dtsc", b"dtsh", b"dtsl", b"dtse",
+];
+
+/// Encrypted audio entries. They're audio too, so a track holding one comes
+/// back as unsupported rather than getting skipped.
+const ENCRYPTED_ENTRIES: &[&[u8; 4]] = &[b"enca", b"drms"];
+
+fn is_audio_entry(kind: &[u8; 4]) -> bool {
+    AUDIO_ENTRIES.contains(&kind) || ENCRYPTED_ENTRIES.contains(&kind)
 }
 
 struct Movie {
@@ -170,20 +195,49 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
         let Some(mdia) = child(src, *trak, b"mdia")? else {
             continue;
         };
-        let Some(hdlr) = child(src, mdia, b"hdlr")? else {
-            continue;
+        let sound = match child(src, mdia, b"hdlr")? {
+            Some(hdlr) => read_body(src, hdlr, 12)?.get(8..12) == Some(b"soun".as_slice()),
+            None => false,
         };
-        if read_body(src, hdlr, 12)?.get(8..12) != Some(b"soun".as_slice()) {
+        let stbl = path(src, mdia, &[b"minf", b"stbl"])?;
+        let stsd = match stbl {
+            Some(stbl) => child(src, stbl, b"stsd")?,
+            None => None,
+        };
+        let entries = match stsd {
+            Some(stsd) => atoms(src, stsd.body + 8, stsd.end)?,
+            None => Vec::new(),
+        };
+        // Any entry counts here, not just the first, because a player can
+        // switch descriptions per chunk. Below, more than one is refused.
+        if !sound && !entries.iter().any(|e| is_audio_entry(&e.kind)) {
             continue;
         }
-
-        let mdhd = child(src, mdia, b"mdhd")?.ok_or_else(|| short("mdhd"))?;
-        let b = read_body(src, mdhd, 32)?;
-        let (ts, dur) = match b.first() {
-            Some(1) => (be32(&b, 20), be64(&b, 24)),
-            _ => (be32(&b, 12), be32(&b, 16).map(u64::from)),
+        let stbl = stbl.ok_or_else(|| short("stbl"))?;
+        let stsd = stsd.ok_or_else(|| short("stsd"))?;
+        let declared = be32(&read_body(src, stsd, 8)?, 4).ok_or_else(|| short("stsd"))?;
+        let entry = match entries.as_slice() {
+            [] => return Err(short("stsd")),
+            [e] if declared == 1 => *e,
+            _ => {
+                return Err(Error::Malformed(
+                    "MP4 audio track doesn't have exactly one sample description".into(),
+                ));
+            }
         };
-        let (ts, dur) = ts.zip(dur).ok_or_else(|| short("mdhd"))?;
+        if ENCRYPTED_ENTRIES.contains(&&entry.kind) {
+            return Err(Error::Unsupported("encrypted MP4 audio".into()));
+        }
+
+        // Only the timescale. mdhd's duration isn't hashed and nothing checks
+        // it against the samples, so the stts sum stands in for it.
+        let mdhd = child(src, mdia, b"mdhd")?.ok_or_else(|| short("mdhd"))?;
+        let b = read_body(src, mdhd, 24)?;
+        let ts = match b.first() {
+            Some(1) => be32(&b, 20),
+            _ => be32(&b, 12),
+        }
+        .ok_or_else(|| short("mdhd"))?;
 
         let mut edits = Vec::new();
         if let Some(elst) = path(src, *trak, &[b"edts", b"elst"])? {
@@ -215,21 +269,18 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
                 edits.push(edit.ok_or_else(|| short("elst"))?);
             }
         }
-
-        let stbl = path(src, mdia, &[b"minf", b"stbl"])?.ok_or_else(|| short("stbl"))?;
-        let stsd = child(src, stbl, b"stsd")?.ok_or_else(|| short("stsd"))?;
-        let entry = atoms(src, stsd.body + 8, stsd.end)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| short("stsd"))?;
-        if matches!(&entry.kind, b"enca" | b"drms") {
-            return Err(Error::Unsupported("encrypted MP4 audio".into()));
+        // With a zero timescale on either side an edit list doesn't mean
+        // anything, and players each make up their own answer.
+        if !edits.is_empty() && (timescale == 0 || ts == 0) {
+            return Err(Error::Malformed(
+                "MP4 edit list with a zero timescale".into(),
+            ));
         }
 
         tracks.push(Track {
             timescale: ts,
-            duration: dur,
             edits,
+            timing: timing(src, stbl)?,
             entry,
             stbl,
         });
@@ -238,6 +289,32 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
         return Err(Error::NoAudio);
     }
     Ok(Movie { timescale, tracks })
+}
+
+/// The sample durations in `stts`, as `(count, delta)` runs. Empty entries
+/// go and neighbours with the same delta get merged, so the same timing with
+/// its runs split up differently comes out the same.
+fn timing<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Vec<(u64, u32)>> {
+    let stts = child(src, stbl, b"stts")?
+        .ok_or_else(|| Error::Malformed("MP4 track has no sample durations".into()))?;
+    let b = read_body(src, stts, 8)?;
+    let n = be32(&b, 4).ok_or_else(|| short("stts"))? as u64;
+    if n * 8 > stts.len().saturating_sub(8) {
+        return Err(short("stts"));
+    }
+    let mut runs: Vec<(u64, u32)> = Vec::new();
+    for e in src.read_vec(stts.body + 8, n * 8)?.chunks_exact(8) {
+        let count = u32::from_be_bytes(e[0..4].try_into().unwrap()) as u64;
+        let delta = u32::from_be_bytes(e[4..8].try_into().unwrap());
+        if count == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((n, d)) if *d == delta && n.checked_add(count).is_some() => *n += count,
+            _ => runs.push((count, delta)),
+        }
+    }
+    Ok(runs)
 }
 
 /// Where the child boxes of a sound sample entry start, which depends on the
@@ -253,18 +330,42 @@ fn entry_children<R: Read + Seek>(src: &mut Source<R>, entry: Atom) -> Result<Ve
 }
 
 /// Find a codec config box among the entry's children, or inside a QuickTime
-/// `wave` box.
+/// `wave` box. More than one is `Malformed`: we'd only hash one of them, and
+/// FFmpeg lets the last one win.
 fn config<R: Read + Seek>(
     src: &mut Source<R>,
     children: &[Atom],
     kind: &[u8; 4],
 ) -> Result<Option<Atom>> {
-    if let Some(a) = find(children, kind) {
-        return Ok(Some(a));
+    let twice = |k: &[u8; 4]| {
+        Error::Malformed(format!(
+            "MP4 sample entry has more than one '{}' box",
+            fourcc(k)
+        ))
+    };
+    let mut found: Vec<Atom> = children
+        .iter()
+        .filter(|a| &a.kind == kind)
+        .copied()
+        .collect();
+    let waves: Vec<Atom> = children
+        .iter()
+        .filter(|a| &a.kind == b"wave")
+        .copied()
+        .collect();
+    match waves.as_slice() {
+        [] => {}
+        [wave] => found.extend(
+            atoms(src, wave.body, wave.end)?
+                .into_iter()
+                .filter(|a| &a.kind == kind),
+        ),
+        _ => return Err(twice(b"wave")),
     }
-    match find(children, b"wave") {
-        Some(wave) => child(src, wave, kind),
-        None => Ok(None),
+    match found.as_slice() {
+        [] => Ok(None),
+        [a] => Ok(Some(*a)),
+        _ => Err(twice(kind)),
     }
 }
 
@@ -385,13 +486,28 @@ fn codec_header<R: Read + Seek>(src: &mut Source<R>, entry: Atom) -> Result<Vec<
     }
     // Anything else: the sound description's own format fields, then every
     // child box apart from the bitrate box.
+    //
+    // QuickTime's version 1 and 2 descriptions carry more after the version 0
+    // fields: v1 has its packet and frame sizes, and v2 has the real rate,
+    // channel count, bit depth and LPCM flags (the old slots just hold
+    // constants). Those count too. The version goes in first and every child
+    // goes in with its length, so one layout can't pass for another.
     let b = read_body(src, entry, 64)?;
+    let version = be16(&b, 8).unwrap_or(0);
+    out.extend(version.to_le_bytes());
     if let Some(fields) = b.get(16..28) {
         out.extend_from_slice(&fields[..4]); // channels, sample size
         out.extend_from_slice(&fields[8..12]); // sample rate
     }
+    let extra = match version {
+        1 => 28..44,
+        2 => 28..64,
+        _ => 0..0,
+    };
+    out.extend_from_slice(b.get(extra).ok_or_else(|| short("sound sample entry"))?);
     for c in children.iter().filter(|c| &c.kind != b"btrt") {
         out.extend(c.kind);
+        out.extend(c.len().to_le_bytes());
         out.extend(read_body(src, *c, 1 << 16)?);
     }
     Ok(out)
@@ -399,16 +515,23 @@ fn codec_header<R: Read + Seek>(src: &mut Source<R>, entry: Atom) -> Result<Vec<
 
 /// The edit list in the track's timescale, or nothing if it's the trivial
 /// "play everything from the start" list that some muxers always write.
-fn gapless(movie_timescale: u32, t: &Track) -> Vec<u8> {
-    let to_media = |d: u64| -> u64 {
-        if movie_timescale == 0 {
-            return d;
-        }
-        (d as u128 * t.timescale as u128 / movie_timescale as u128).min(u64::MAX as u128) as u64
-    };
+///
+/// "Everything" is the stts sum. If stts doesn't cover exactly the `samples`
+/// there are, players have to guess the timing of the rest, so a full-length
+/// edit isn't clearly a no-op and it gets hashed.
+fn gapless(movie_timescale: u32, t: &Track, samples: u64) -> Vec<u8> {
+    // movie() has already refused an edit list with a zero timescale.
+    let to_media = |d: u64| d as u128 * t.timescale as u128 / movie_timescale.max(1) as u128;
+    let count: u128 = t.timing.iter().map(|&(n, _)| n as u128).sum();
+    let length: u128 = t.timing.iter().map(|&(n, d)| n as u128 * d as u128).sum();
     let trivial = match t.edits.as_slice() {
         [] => true,
-        [e] => e.media_time == 0 && e.rate == 0x10000 && to_media(e.duration) >= t.duration,
+        [e] => {
+            e.media_time == 0
+                && e.rate == 0x10000
+                && count == samples as u128
+                && to_media(e.duration) >= length
+        }
         _ => false,
     };
     if trivial {
@@ -417,7 +540,7 @@ fn gapless(movie_timescale: u32, t: &Track) -> Vec<u8> {
     let mut out = Vec::with_capacity(t.edits.len() * 20);
     for e in &t.edits {
         out.extend(e.media_time.to_le_bytes());
-        out.extend(to_media(e.duration).to_le_bytes());
+        out.extend((to_media(e.duration).min(u64::MAX as u128) as u64).to_le_bytes());
         out.extend(e.rate.to_le_bytes());
     }
     out
@@ -529,16 +652,18 @@ fn samples<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Samples> {
     if n * 12 > stsc.len().saturating_sub(8) {
         return Err(short("stsc"));
     }
-    let runs: Vec<(u64, u64)> = src
-        .read_vec(stsc.body + 8, n * 12)?
-        .chunks_exact(12)
-        .map(|c| {
-            (
-                u32::from_be_bytes(c[0..4].try_into().unwrap()) as u64,
-                u32::from_be_bytes(c[4..8].try_into().unwrap()) as u64,
-            )
-        })
-        .collect();
+    let mut runs: Vec<(u64, u64)> = Vec::with_capacity(n as usize);
+    for c in src.read_vec(stsc.body + 8, n * 12)?.chunks_exact(12) {
+        let field = |i: usize| u32::from_be_bytes(c[i..i + 4].try_into().unwrap()) as u64;
+        // There's only ever one sample description (movie() checks), so
+        // anything pointing elsewhere is broken.
+        if field(8) != 1 {
+            return Err(Error::Malformed(
+                "MP4 stsc points at a sample description that isn't there".into(),
+            ));
+        }
+        runs.push((field(0), field(4)));
+    }
 
     let mut chunks = Vec::with_capacity(offsets.len());
     let mut sample = 0u64;
@@ -571,17 +696,60 @@ fn samples<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Samples> {
     Ok(s)
 }
 
+/// The sample tables of every track, once it's clear no two chunks share any
+/// bytes, in the same track or across tracks. Muxers never do that, and a
+/// file that points thousands of chunks at the same bytes would have us hash
+/// them thousands of times, which is quadratic in the file size.
+fn all_samples<R: Read + Seek>(src: &mut Source<R>, tracks: &[Track]) -> Result<Vec<Samples>> {
+    let all = tracks
+        .iter()
+        .map(|t| samples(src, t.stbl))
+        .collect::<Result<Vec<_>>>()?;
+    let mut total = 0u64;
+    let mut ranges = Vec::new();
+    for s in &all {
+        for &(offset, first, n) in &s.chunks {
+            let bytes = s.bytes(first, n);
+            total = total.saturating_add(bytes);
+            if bytes > 0 {
+                ranges.push((offset, bytes));
+            }
+        }
+    }
+    // The cheap check first: there can't be more sample data than file.
+    if total > src.len() {
+        return Err(Error::Malformed(
+            "MP4 sample tables add up to more than the whole file".into(),
+        ));
+    }
+    ranges.sort_unstable();
+    // samples() has checked every chunk ends inside the file, so this can't
+    // overflow.
+    if ranges.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+        return Err(Error::Malformed("MP4 chunks overlap".into()));
+    }
+    Ok(all)
+}
+
 pub(crate) fn stream<R: Read + Seek>(
     src: &mut Source<R>,
     start: u64,
     d: &mut Digest,
 ) -> Result<()> {
     let m = movie(src, start)?;
-    for t in &m.tracks {
+    let all = all_samples(src, &m.tracks)?;
+    for (t, s) in m.tracks.iter().zip(&all) {
         d.section(&codec_header(src, t.entry)?);
-        d.section(&gapless(m.timescale, t));
+        d.section(&gapless(m.timescale, t, s.count));
 
-        let s = samples(src, t.stbl)?;
+        // Sample durations, which is the timeline the edit list sits on.
+        let mut timing = Vec::with_capacity(t.timing.len() * 12);
+        for &(n, delta) in &t.timing {
+            timing.extend(n.to_le_bytes());
+            timing.extend(delta.to_le_bytes());
+        }
+        d.section(&timing);
+
         // Sample sizes as runs of (size, count), so a fixed-size table and a
         // full table listing the same sizes hash the same.
         let mut runs = Vec::new();
@@ -689,7 +857,7 @@ pub(crate) fn pcm<R: Read + Seek>(
             });
             let mut buf = vec![0i32; info.max_samples_per_packet() as usize];
             let mut decoder = alac::Decoder::new(info);
-            let s = samples(src, t.stbl)?;
+            let s = all_samples(src, &m.tracks)?.remove(0);
             let mut cursor = SampleCursor::new();
             while let Some(packet) = cursor.next(src, &s)? {
                 let n = guard("ALAC", || {
@@ -706,7 +874,7 @@ pub(crate) fn pcm<R: Read + Seek>(
         }
         b"fLaC" => {
             let si = flac_streaminfo(src, &children)?;
-            let s = samples(src, t.stbl)?;
+            let s = all_samples(src, &m.tracks)?.remove(0);
             let mut cursor = SampleCursor::new();
             flac::decode_frames(&si, || cursor.next(src, &s), out)
         }
