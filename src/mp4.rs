@@ -326,6 +326,14 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
                 "MP4 edit list with a zero timescale".into(),
             ));
         }
+        // FFmpeg moves samples by their composition offsets before it cuts
+        // them to the edit list, and symphonia ignores the offsets. Audio
+        // doesn't have them, so any that do something get refused.
+        if !edits.is_empty() && composition_offsets(src, stbl)? {
+            return Err(Error::Malformed(
+                "MP4 audio track has composition offsets (ctts) under an edit list".into(),
+            ));
+        }
 
         tracks.push(Track {
             timescale: ts,
@@ -339,6 +347,26 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
         return Err(Error::NoAudio);
     }
     Ok(Movie { timescale, tracks })
+}
+
+/// Whether `ctts` moves any sample.
+fn composition_offsets<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<bool> {
+    let Some(ctts) = child(src, stbl, b"ctts")? else {
+        return Ok(false);
+    };
+    let b = read_body(src, ctts, 8)?;
+    let n = be32(&b, 4).ok_or_else(|| short("ctts"))? as u64;
+    if n * 8 > ctts.len().saturating_sub(8) {
+        return Err(short("ctts"));
+    }
+    let mut moved = false;
+    src.visit(ctts.body + 8, n * 8, 8, |entries| {
+        moved |= entries
+            .chunks_exact(8)
+            .any(|e| e[..4] != [0; 4] && e[4..] != [0; 4]);
+        Ok(())
+    })?;
+    Ok(moved)
 }
 
 /// The sample durations in `stts`, as `(count, delta)` runs. Empty entries

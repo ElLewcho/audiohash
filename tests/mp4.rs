@@ -1032,6 +1032,37 @@ fn second_edit_list_is_malformed() {
     }
 }
 
+/// FFmpeg moves samples by their ctts offsets before cutting them to the
+/// edit list, and symphonia doesn't, so offsets under an edit list are an
+/// error. All-zero offsets, or offsets with no edit list, don't move what's
+/// played.
+#[test]
+fn composition_offsets_under_an_edit_list_are_malformed() {
+    let p = pcm(2, 44100, 16, 256 * 200, 63);
+    let ctts = |offset: u32| {
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend(200u32.to_be_bytes());
+        body.extend(offset.to_be_bytes());
+        full_box(b"ctts", &body)
+    };
+    let stbl: &[&[u8; 4]] = &[b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+    let plain = movie(&[alac_trak(&p)]);
+    let mut t = alac_trak(&p);
+    t.edits = vec![(1000, 1024)];
+    let edited = movie(&[t]);
+
+    assert_eq!(
+        stream(&add_child(&plain, stbl, &ctts(4096))),
+        stream(&plain)
+    );
+    assert_eq!(stream(&add_child(&edited, stbl, &ctts(0))), stream(&edited));
+    let moved = add_child(&edited, stbl, &ctts(4096));
+    for mode in [Mode::Stream, Mode::Pcm] {
+        let r = try_hash(&moved, mode);
+        assert!(matches!(r, Err(Error::Malformed(_))), "{mode:?}: {r:?}");
+    }
+}
+
 /// The same with mvhd: a timescale of 1 in the first makes the edit a no-op,
 /// and the 1000 in the second makes it 0.25 s.
 #[test]
