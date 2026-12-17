@@ -1,12 +1,16 @@
 //! WAV, including RF64 and WAVE_FORMAT_EXTENSIBLE.
 //!
-//! Stream mode hashes the `fmt ` chunk (how to play the audio) and the `data`
-//! chunk (the audio). `LIST`, `id3 `, `bext`, `cue ` and friends are ignored.
+//! Stream mode hashes a canonical form of the `fmt ` chunk (how to play the
+//! audio) and the `data` chunk (the audio). `LIST`, `id3 `, `bext`, `cue `,
+//! `iXML` and friends are skipped. For PCM and float audio the `fmt ` chunk is
+//! boiled down to the fields that change playback, so a plain header and an
+//! extensible one describing the same samples hash the same, and a wrong
+//! byte-rate field doesn't count.
 
 use std::io::{Read, Seek};
 
 use crate::digest::Digest;
-use crate::pcm::{self, PcmWriter, Spec};
+use crate::pcm::{Kind, Packed, PcmWriter, Spec};
 use crate::source::Source;
 use crate::{Error, Result};
 
@@ -30,15 +34,15 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
         let mut size = u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64;
         let body = pos + 8;
 
-        if rf64 && id == b"ds64" {
+        if rf64 && id == b"ds64" && size >= 16 {
             let mut d = [0u8; 16];
             src.read_exact_at(body, &mut d)?;
             ds64_data = Some(u64::from_le_bytes(d[8..16].try_into().unwrap()));
         }
         if id == b"data" && size == 0xFFFF_FFFF {
-            if let Some(s) = ds64_data {
-                size = s;
-            }
+            // RF64 keeps the real size in ds64. Plain WAVs written to a pipe
+            // use the same marker for "until the end of the file".
+            size = ds64_data.unwrap_or(end - body);
         }
 
         // Recorders that crashed mid-write leave sizes that run past the end.
@@ -57,26 +61,26 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
     })
 }
 
-pub(crate) fn stream<R: Read + Seek>(
-    src: &mut Source<R>,
-    start: u64,
-    d: &mut Digest,
-) -> Result<()> {
-    let l = layout(src, start)?;
-    src.section(l.fmt.0, l.fmt.1, d)?;
-    src.section(l.data.0, l.data.1, d)
+/// The playback-relevant fields of a `fmt ` chunk.
+struct Fmt {
+    /// The real format tag: the extensible sub-format if there's one.
+    tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    block_align: u16,
+    /// Bytes per sample in the file.
+    width: u16,
+    /// Significant bits per sample.
+    bits: u16,
 }
 
-pub(crate) fn pcm<R: Read + Seek>(
-    src: &mut Source<R>,
-    start: u64,
-    out: &mut PcmWriter,
-) -> Result<()> {
-    let l = layout(src, start)?;
-    if l.fmt.1 < 16 {
+const PCM: u16 = 1;
+const FLOAT: u16 = 3;
+
+fn parse_fmt(f: &[u8]) -> Result<Fmt> {
+    if f.len() < 16 {
         return Err(Error::Malformed("WAV fmt chunk is too short".into()));
     }
-    let f = src.read_vec(l.fmt.0, l.fmt.1.min(64))?;
     let u16_at = |i: usize| u16::from_le_bytes([f[i], f[i + 1]]);
     let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
 
@@ -95,40 +99,98 @@ pub(crate) fn pcm<R: Read + Seek>(
         }
         tag = u16_at(24);
     }
-    if tag != 1 {
-        return Err(Error::Unsupported(format!(
-            "WAV sample format {tag:#06x}: only integer PCM can be hashed as decoded audio"
-        )));
+    let width = block_align.checked_div(channels).unwrap_or(0);
+    Ok(Fmt {
+        tag,
+        channels,
+        sample_rate,
+        block_align,
+        width,
+        bits,
+    })
+}
+
+pub(crate) fn stream<R: Read + Seek>(
+    src: &mut Source<R>,
+    start: u64,
+    d: &mut Digest,
+) -> Result<()> {
+    let l = layout(src, start)?;
+    let raw = src.read_vec(l.fmt.0, l.fmt.1.min(4096))?;
+    let f = parse_fmt(&raw)?;
+    if f.tag == PCM || f.tag == FLOAT {
+        let mut canon = Vec::with_capacity(14);
+        canon.extend(f.tag.to_le_bytes());
+        canon.extend(f.channels.to_le_bytes());
+        canon.extend(f.sample_rate.to_le_bytes());
+        canon.extend(f.block_align.to_le_bytes());
+        canon.extend(f.width.to_le_bytes());
+        canon.extend(f.bits.to_le_bytes());
+        d.section(&canon);
+    } else {
+        // Compressed formats (ADPCM, MP3-in-WAV…) keep codec setup in the
+        // extra bytes, so all of it counts.
+        d.section(&raw);
     }
-    if channels == 0 || block_align == 0 || block_align % channels != 0 {
+    src.section(l.data.0, l.data.1, d)
+}
+
+pub(crate) fn pcm<R: Read + Seek>(
+    src: &mut Source<R>,
+    start: u64,
+    out: &mut PcmWriter,
+) -> Result<()> {
+    let l = layout(src, start)?;
+    let raw = src.read_vec(l.fmt.0, l.fmt.1.min(4096))?;
+    let f = parse_fmt(&raw)?;
+    if f.channels == 0 || f.block_align == 0 || f.block_align % f.channels != 0 {
         return Err(Error::Malformed(
             "WAV block alignment doesn't fit the channel count".into(),
         ));
     }
-    let width = (block_align / channels) as u32;
-    if !(1..=4).contains(&width) || bits == 0 || bits as u32 > width * 8 {
-        return Err(Error::Unsupported(format!(
-            "WAV with {bits}-bit samples in {width}-byte containers"
-        )));
-    }
+    let width = f.width as u32;
 
-    out.begin(Spec {
-        sample_rate,
-        channels,
-        bits,
-    });
-    // Samples are left-justified in their container; shift down to the
-    // significant bits so the canonical value is right-justified.
-    let shift = width * 8 - bits as u32;
-    src.visit(l.data.0, l.data.1, block_align as usize, |bytes| {
-        for s in bytes.chunks_exact(width as usize) {
-            let v = if width == 1 {
-                s[0] as i32 - 128 // 8-bit WAV is unsigned
-            } else {
-                pcm::signed(s, true)
+    match f.tag {
+        PCM => {
+            if !(1..=4).contains(&width) || f.bits == 0 || f.bits as u32 > width * 8 {
+                return Err(Error::Unsupported(format!(
+                    "WAV with {}-bit samples in {width}-byte containers",
+                    f.bits
+                )));
+            }
+            out.begin(Spec {
+                sample_rate: f.sample_rate,
+                channels: f.channels,
+                bits: f.bits,
+                kind: Kind::Int,
+            });
+            // Samples are left-justified in their container; shift down to the
+            // significant bits so the canonical value is right-justified.
+            let packed = Packed {
+                width: width as usize,
+                little_endian: true,
+                unsigned: width == 1, // 8-bit WAV is unsigned
+                shift: width * 8 - f.bits as u32,
             };
-            out.push(v >> shift);
+            src.visit(l.data.0, l.data.1, f.block_align as usize, |bytes| {
+                out.push_packed(bytes, packed);
+                Ok(())
+            })
         }
-        Ok(())
-    })
+        FLOAT if width == 4 || width == 8 => {
+            out.begin(Spec {
+                sample_rate: f.sample_rate,
+                channels: f.channels,
+                bits: (width * 8) as u16,
+                kind: Kind::Float,
+            });
+            src.visit(l.data.0, l.data.1, f.block_align as usize, |bytes| {
+                out.push_bytes(bytes); // already little-endian
+                Ok(())
+            })
+        }
+        tag => Err(Error::Unsupported(format!(
+            "WAV sample format {tag:#06x}: only integer and float PCM can be hashed as decoded audio"
+        ))),
+    }
 }

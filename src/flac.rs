@@ -1,13 +1,16 @@
 //! FLAC.
 //!
-//! Stream mode hashes STREAMINFO and the audio frames. Every other metadata
-//! block (VORBIS_COMMENT, PICTURE, PADDING, SEEKTABLE, APPLICATION…) is
-//! ignored, as are ID3 tags that some tools glue onto either end.
+//! Stream mode hashes the audio frames plus the three STREAMINFO fields that
+//! change how they decode: sample rate, channels and bit depth. Every other
+//! metadata block (VORBIS_COMMENT, PICTURE, PADDING, SEEKTABLE…) is skipped,
+//! as are ID3 tags some tools glue onto either end. The rest of STREAMINFO
+//! (frame size hints, total samples, the MD5 of the audio) is bookkeeping
+//! that remuxers rewrite or leave blank, so it doesn't count either.
 
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 
 use crate::digest::Digest;
-use crate::pcm::{PcmWriter, Spec};
+use crate::pcm::{Kind, PcmWriter, Spec};
 use crate::source::Source;
 use crate::{Error, Result, tags};
 
@@ -57,13 +60,30 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
     })
 }
 
+/// Sample rate, channels and bit depth from a 34-byte STREAMINFO body, as
+/// they go into the hash.
+pub(crate) fn canonical_streaminfo(si: &[u8]) -> Result<[u8; 6]> {
+    if si.len() < 18 {
+        return Err(Error::Malformed("FLAC STREAMINFO is too short".into()));
+    }
+    let rate = (si[10] as u32) << 12 | (si[11] as u32) << 4 | (si[12] as u32) >> 4;
+    let channels = ((si[12] >> 1) & 7) + 1;
+    let bits = ((si[12] & 1) << 4 | si[13] >> 4) + 1;
+    let mut out = [0u8; 6];
+    out[..4].copy_from_slice(&rate.to_le_bytes());
+    out[4] = channels;
+    out[5] = bits;
+    Ok(out)
+}
+
 pub(crate) fn stream<R: Read + Seek>(
     src: &mut Source<R>,
     start: u64,
     d: &mut Digest,
 ) -> Result<()> {
     let l = layout(src, start)?;
-    src.section(l.streaminfo.0, l.streaminfo.1, d)?;
+    let si = src.read_vec(l.streaminfo.0, l.streaminfo.1.min(34))?;
+    d.section(&canonical_streaminfo(&si)?);
     src.section(l.audio.0, l.audio.1, d)
 }
 
@@ -72,6 +92,57 @@ fn flac_err(e: claxon::Error) -> Error {
         claxon::Error::IoError(e) => Error::Io(e),
         other => Error::Malformed(format!("FLAC: {other}")),
     }
+}
+
+/// Decode a FLAC stream (starting at `fLaC`) into the canonical PCM form.
+fn decode<R: Read>(reader: R, out: &mut PcmWriter) -> Result<()> {
+    let mut flac = claxon::FlacReader::new(reader).map_err(flac_err)?;
+    let info = flac.streaminfo();
+    let channels = info.channels;
+    out.begin(Spec {
+        sample_rate: info.sample_rate,
+        channels: channels as u16,
+        bits: info.bits_per_sample as u16,
+        kind: Kind::Int,
+    });
+
+    let mut blocks = flac.blocks();
+    let mut buffer = Vec::new();
+    while let Some(block) = blocks.read_next_or_eof(buffer).map_err(flac_err)? {
+        // claxon takes the channel count from each frame header and doesn't
+        // check it against STREAMINFO, so a broken frame can have fewer.
+        if block.channels() != channels {
+            return Err(Error::Malformed(format!(
+                "FLAC frame has {} channels but the stream has {channels}",
+                block.channels()
+            )));
+        }
+        let len = block.duration() as usize;
+        match channels {
+            1 => {
+                for &s in &block.channel(0)[..len] {
+                    out.push(s);
+                }
+            }
+            2 => {
+                let (l, r) = (&block.channel(0)[..len], &block.channel(1)[..len]);
+                for (&a, &b) in l.iter().zip(r) {
+                    out.push(a);
+                    out.push(b);
+                }
+            }
+            _ => {
+                let chans: Vec<&[i32]> = (0..channels).map(|c| &block.channel(c)[..len]).collect();
+                for i in 0..len {
+                    for c in &chans {
+                        out.push(c[i]);
+                    }
+                }
+            }
+        }
+        buffer = block.into_buffer();
+    }
+    Ok(())
 }
 
 pub(crate) fn pcm<R: Read + Seek>(
@@ -84,25 +155,49 @@ pub(crate) fn pcm<R: Read + Seek>(
     // mistaken for a broken frame.
     let end = l.audio.0 + l.audio.1;
     let reader = src.reader_at(start)?.take(end - start);
-    let mut flac = claxon::FlacReader::new(reader).map_err(flac_err)?;
+    decode(reader, out)
+}
 
-    let info = flac.streaminfo();
-    let channels = info.channels;
-    out.begin(Spec {
-        sample_rate: info.sample_rate,
-        channels: channels as u16,
-        bits: info.bits_per_sample as u16,
-    });
+/// Decode FLAC frames that live in another container (Ogg, MP4). `frames`
+/// hands over one chunk of frame data at a time and `None` at the end.
+pub(crate) fn decode_frames(
+    streaminfo: &[u8],
+    frames: impl FnMut() -> Result<Option<Vec<u8>>>,
+    out: &mut PcmWriter,
+) -> Result<()> {
+    if streaminfo.len() < 34 {
+        return Err(Error::Malformed("FLAC STREAMINFO is too short".into()));
+    }
+    // Rebuild the start of a native FLAC file: marker, then STREAMINFO as the
+    // only (and so last) metadata block.
+    let mut head = b"fLaC\x80\x00\x00\x22".to_vec();
+    head.extend_from_slice(&streaminfo[..34]);
+    let reader = Chain {
+        current: io::Cursor::new(head),
+        next: frames,
+    };
+    decode(reader, out)
+}
 
-    let mut blocks = flac.blocks();
-    let mut buffer = Vec::new();
-    while let Some(block) = blocks.read_next_or_eof(buffer).map_err(flac_err)? {
-        for i in 0..block.duration() {
-            for ch in 0..channels {
-                out.push(block.sample(ch, i));
+/// A reader that pulls its bytes from a closure, one chunk at a time.
+struct Chain<F> {
+    current: io::Cursor<Vec<u8>>,
+    next: F,
+}
+
+impl<F: FnMut() -> Result<Option<Vec<u8>>>> Read for Chain<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.current.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            match (self.next)() {
+                Ok(Some(chunk)) => self.current = io::Cursor::new(chunk),
+                Ok(None) => return Ok(0),
+                Err(Error::Io(e)) => return Err(e),
+                Err(e) => return Err(io::Error::other(e)),
             }
         }
-        buffer = block.into_buffer();
     }
-    Ok(())
 }

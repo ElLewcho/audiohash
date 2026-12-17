@@ -133,6 +133,7 @@ fn flac_tags_do_not_change_stream_hash() {
             blocks: &blocks,
             id3v2_prefix: true,
             id3v1_suffix: true,
+            ..Default::default()
         },
     );
     assert_ne!(h(&plain, Mode::File), h(&tagged, Mode::File));
@@ -213,7 +214,7 @@ fn mp3_has_no_pcm_mode() {
         Cursor::new(mp3_frames(10, 1)),
         Options::new().mode(Mode::Pcm),
     );
-    assert!(matches!(r, Err(Error::Unsupported(_))));
+    assert!(matches!(r, Err(Error::Lossy("MP3"))));
 }
 
 // ---------- decoded PCM across formats ----------
@@ -290,7 +291,12 @@ fn unknown_and_unsupported_formats_are_reported() {
     );
     assert!(matches!(r, Err(Error::UnknownFormat)));
     let r = audiohash::hash_reader(Cursor::new(b"OggS\0\x02rest".to_vec()), Options::new());
-    assert!(matches!(r, Err(Error::Unsupported(_))));
+    assert!(matches!(r, Err(Error::NoAudio)));
+    let r = audiohash::hash_reader(
+        Cursor::new(b"\0\0\0\x10ftypM4A \0\0\0\0".to_vec()),
+        Options::new(),
+    );
+    assert!(matches!(r, Err(Error::Malformed(_))), "{r:?}");
 }
 
 #[test]
@@ -309,6 +315,7 @@ fn damaged_files_never_panic() {
                 blocks: &[(4, vorbis_comment("t"))],
                 id3v2_prefix: true,
                 id3v1_suffix: true,
+                ..Default::default()
             },
         ),
         mp3,

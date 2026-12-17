@@ -6,9 +6,31 @@ rust-version = "1.85"
 description = "Metadata-independent audio hashing: hash the audio, not the tags"
 license = "MIT OR Apache-2.0"
 keywords = ["audio", "hash", "duplicate", "flac", "mp3"]
-categories = ["multimedia::audio", "algorithms"]
+categories = ["multimedia::audio", "algorithms", "command-line-utilities"]
+readme = "README.md"
+exclude = ["/fuzz", "/.github"]
+
+[lib]
+bench = false
+
+[[bin]]
+name = "audiohash"
+path = "src/main.rs"
+bench = false
 
 [dependencies]
 blake3 = "1"
 sha2 = "0.10"
 claxon = "0.4"
+alac = { version = "0.5", default-features = false }
+serde = { version = "1", optional = true }
+
+[features]
+serde = ["dep:serde"]
+
+[dev-dependencies]
+serde_json = "1"
+
+[[bench]]
+name = "throughput"
+harness = false

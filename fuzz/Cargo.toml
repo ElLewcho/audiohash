@@ -1,0 +1,23 @@
+[package]
+name = "audiohash-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+audiohash = { path = ".." }
+
+# Keep this out of the main crate's workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "hash"
+path = "fuzz_targets/hash.rs"
+test = false
+doc = false
+bench = false

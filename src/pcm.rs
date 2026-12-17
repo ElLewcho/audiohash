@@ -1,19 +1,42 @@
 //! The canonical decoded form.
 //!
-//! Every lossless format is reduced to the same thing: a header with sample
-//! rate, channel count and bit depth, then the samples interleaved as signed,
-//! right-justified `i32` little-endian. A 16-bit WAV and a 16-bit FLAC of the
-//! same audio therefore hash the same, and a 20-bit recording stored in 24-bit
-//! WAV containers matches the same recording in a 20-bit FLAC.
+//! Every lossless format comes down to the same thing: a header with sample
+//! rate, channel count, significant bit depth and sample kind, then the
+//! samples interleaved. Integer samples are signed, right-justified `i32`
+//! little-endian; float samples are their IEEE bits, little-endian. A 16-bit
+//! WAV and a 16-bit FLAC of the same audio therefore hash the same, and a
+//! 20-bit recording stored in 24-bit WAV containers matches the same
+//! recording in a 20-bit FLAC.
 
 use crate::digest::Digest;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Int = 0,
+    Float = 1,
+}
 
 pub(crate) struct Spec {
     pub sample_rate: u32,
     pub channels: u16,
-    /// Significant bits per sample, not the container size.
+    /// Significant bits per sample, not the container size. 32 or 64 for floats.
     pub bits: u16,
+    pub kind: Kind,
 }
+
+/// How packed integer samples sit in a file.
+#[derive(Clone, Copy)]
+pub(crate) struct Packed {
+    /// Bytes per sample, 1 to 4.
+    pub width: usize,
+    pub little_endian: bool,
+    /// 8-bit WAV is unsigned; everything else is signed.
+    pub unsigned: bool,
+    /// Container bits minus significant bits.
+    pub shift: u32,
+}
+
+const FLUSH_AT: usize = 64 * 1024;
 
 pub(crate) struct PcmWriter<'a> {
     digest: &'a mut Digest,
@@ -24,7 +47,7 @@ impl<'a> PcmWriter<'a> {
     pub fn new(digest: &'a mut Digest) -> Self {
         Self {
             digest,
-            buf: Vec::with_capacity(64 * 1024),
+            buf: Vec::with_capacity(FLUSH_AT + 8),
         }
     }
 
@@ -33,12 +56,82 @@ impl<'a> PcmWriter<'a> {
         self.digest.update(&spec.sample_rate.to_le_bytes());
         self.digest.update(&spec.channels.to_le_bytes());
         self.digest.update(&spec.bits.to_le_bytes());
+        self.digest.update(&[spec.kind as u8]);
     }
 
+    /// An integer sample, already right-justified.
+    #[inline]
     pub fn push(&mut self, sample: i32) {
         self.buf.extend_from_slice(&sample.to_le_bytes());
-        if self.buf.len() >= 64 * 1024 {
+        if self.buf.len() >= FLUSH_AT {
             self.flush();
+        }
+    }
+
+    /// Bytes already in canonical form: little-endian floats.
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() >= FLUSH_AT {
+            self.flush();
+        }
+    }
+
+    /// Big-endian floats, `width` bytes each.
+    pub fn push_floats_be(&mut self, bytes: &[u8], width: usize) {
+        for s in bytes.chunks_exact(width) {
+            let mut le = [0u8; 8];
+            le[..width].copy_from_slice(s);
+            le[..width].reverse();
+            self.push_bytes(&le[..width]);
+        }
+    }
+
+    /// Packed integer samples, converted to the canonical form. Each layout
+    /// gets its own loop so the compiler knows the width.
+    pub fn push_packed(&mut self, bytes: &[u8], p: Packed) {
+        let shift = p.shift;
+        match (p.width, p.little_endian) {
+            (1, _) if p.unsigned => {
+                for &b in bytes {
+                    self.push((b as i32 - 128) >> shift);
+                }
+            }
+            (1, _) => {
+                for &b in bytes {
+                    self.push((b as i8 as i32) >> shift);
+                }
+            }
+            (2, true) => {
+                for s in bytes.chunks_exact(2) {
+                    self.push(i16::from_le_bytes([s[0], s[1]]) as i32 >> shift);
+                }
+            }
+            (2, false) => {
+                for s in bytes.chunks_exact(2) {
+                    self.push(i16::from_be_bytes([s[0], s[1]]) as i32 >> shift);
+                }
+            }
+            (3, true) => {
+                for s in bytes.chunks_exact(3) {
+                    self.push(i32::from_le_bytes([0, s[0], s[1], s[2]]) >> (8 + shift));
+                }
+            }
+            (3, false) => {
+                for s in bytes.chunks_exact(3) {
+                    self.push(i32::from_be_bytes([s[0], s[1], s[2], 0]) >> (8 + shift));
+                }
+            }
+            (4, true) => {
+                for s in bytes.chunks_exact(4) {
+                    self.push(i32::from_le_bytes([s[0], s[1], s[2], s[3]]) >> shift);
+                }
+            }
+            (4, false) => {
+                for s in bytes.chunks_exact(4) {
+                    self.push(i32::from_be_bytes([s[0], s[1], s[2], s[3]]) >> shift);
+                }
+            }
+            _ => unreachable!("sample widths are checked before decoding"),
         }
     }
 
@@ -50,20 +143,4 @@ impl<'a> PcmWriter<'a> {
     pub fn finish(mut self) {
         self.flush();
     }
-}
-
-/// Assemble `bytes` (1 to 4 of them) as a signed integer.
-pub(crate) fn signed(bytes: &[u8], little_endian: bool) -> i32 {
-    let mut raw = 0u32;
-    if little_endian {
-        for (i, b) in bytes.iter().enumerate() {
-            raw |= (*b as u32) << (8 * i);
-        }
-    } else {
-        for b in bytes {
-            raw = (raw << 8) | *b as u32;
-        }
-    }
-    let shift = 32 - 8 * bytes.len() as u32;
-    ((raw << shift) as i32) >> shift
 }

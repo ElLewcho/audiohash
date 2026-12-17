@@ -1,12 +1,13 @@
 //! AIFF and AIFF-C.
 //!
-//! Stream mode hashes the `COMM` chunk and the sound data inside `SSND`.
-//! `NAME`, `AUTH`, `ANNO`, `(c) `, `ID3 ` and friends are ignored.
+//! Stream mode hashes a canonical form of the `COMM` chunk and the sound data
+//! inside `SSND`. `NAME`, `AUTH`, `ANNO`, `(c) `, `ID3 ` and friends are
+//! skipped, and so is the human-readable compression name in AIFF-C.
 
 use std::io::{Read, Seek};
 
 use crate::digest::Digest;
-use crate::pcm::{self, PcmWriter, Spec};
+use crate::pcm::{Kind, Packed, PcmWriter, Spec};
 use crate::source::Source;
 use crate::{Error, Result};
 
@@ -53,16 +54,6 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
     })
 }
 
-pub(crate) fn stream<R: Read + Seek>(
-    src: &mut Source<R>,
-    start: u64,
-    d: &mut Digest,
-) -> Result<()> {
-    let l = layout(src, start)?;
-    src.section(l.comm.0, l.comm.1, d)?;
-    src.section(l.ssnd.0, l.ssnd.1, d)
-}
-
 /// Decode the 80-bit IEEE extended float AIFF uses for its sample rate.
 fn extended_to_u32(b: &[u8]) -> Option<u32> {
     let exp = (((b[0] & 0x7F) as i32) << 8 | b[1] as i32) - 16383;
@@ -71,57 +62,169 @@ fn extended_to_u32(b: &[u8]) -> Option<u32> {
     (rate.is_finite() && rate >= 1.0 && rate <= u32::MAX as f64).then(|| rate.round() as u32)
 }
 
+/// How the samples in SSND are stored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    IntBig,
+    IntLittle,
+    Float32,
+    Float64,
+    /// Anything else: a compressed codec, hashed as-is.
+    Other([u8; 4]),
+}
+
+struct Comm {
+    channels: u16,
+    frames: u64,
+    bits: u16,
+    sample_rate: u32,
+    encoding: Encoding,
+}
+
+fn parse_comm(c: &[u8], aifc: bool) -> Result<Comm> {
+    if c.len() < 18 {
+        return Err(Error::Malformed("AIFF COMM chunk is too short".into()));
+    }
+    let encoding = if aifc {
+        let tag: [u8; 4] = c
+            .get(18..22)
+            .ok_or_else(|| Error::Malformed("AIFF-C COMM chunk is too short".into()))?
+            .try_into()
+            .unwrap();
+        match &tag {
+            b"NONE" | b"twos" => Encoding::IntBig,
+            b"sowt" => Encoding::IntLittle,
+            b"fl32" | b"FL32" => Encoding::Float32,
+            b"fl64" | b"FL64" => Encoding::Float64,
+            _ => Encoding::Other(tag),
+        }
+    } else {
+        Encoding::IntBig
+    };
+    Ok(Comm {
+        channels: u16::from_be_bytes([c[0], c[1]]),
+        frames: u32::from_be_bytes(c[2..6].try_into().unwrap()) as u64,
+        bits: u16::from_be_bytes([c[6], c[7]]),
+        sample_rate: extended_to_u32(&c[8..18])
+            .ok_or_else(|| Error::Malformed("AIFF sample rate isn't a valid number".into()))?,
+        encoding,
+    })
+}
+
+impl Comm {
+    /// Bytes per sample, for the uncompressed encodings.
+    fn width(&self) -> Option<u32> {
+        match self.encoding {
+            Encoding::IntBig | Encoding::IntLittle => Some(self.bits.div_ceil(8) as u32),
+            Encoding::Float32 => Some(4),
+            Encoding::Float64 => Some(8),
+            Encoding::Other(_) => None,
+        }
+    }
+}
+
+pub(crate) fn stream<R: Read + Seek>(
+    src: &mut Source<R>,
+    start: u64,
+    d: &mut Digest,
+) -> Result<()> {
+    let l = layout(src, start)?;
+    let raw = src.read_vec(l.comm.0, l.comm.1.min(4096))?;
+    let c = parse_comm(&raw, l.aifc)?;
+
+    let tag = match c.encoding {
+        Encoding::IntBig => *b"NONE",
+        Encoding::IntLittle => *b"sowt",
+        Encoding::Float32 => *b"fl32",
+        Encoding::Float64 => *b"fl64",
+        Encoding::Other(t) => t,
+    };
+    let mut canon = Vec::with_capacity(20);
+    canon.extend(tag);
+    canon.extend(c.channels.to_be_bytes());
+    canon.extend(c.bits.to_be_bytes());
+    canon.extend(c.sample_rate.to_be_bytes());
+
+    // For plain samples the frame count just says how much of SSND is audio,
+    // so trim to it. Compressed data can't be measured that way, so the count
+    // goes into the hash instead.
+    let len = match c.width() {
+        Some(w) => l
+            .ssnd
+            .1
+            .min(c.frames.saturating_mul(w as u64 * c.channels as u64)),
+        None => {
+            canon.extend(c.frames.to_be_bytes());
+            l.ssnd.1
+        }
+    };
+    d.section(&canon);
+    src.section(l.ssnd.0, len, d)
+}
+
 pub(crate) fn pcm<R: Read + Seek>(
     src: &mut Source<R>,
     start: u64,
     out: &mut PcmWriter,
 ) -> Result<()> {
     let l = layout(src, start)?;
-    let c = src.read_vec(l.comm.0, l.comm.1.min(64))?;
-    if c.len() < 18 {
-        return Err(Error::Malformed("AIFF COMM chunk is too short".into()));
-    }
-    let channels = u16::from_be_bytes([c[0], c[1]]);
-    let frames = u32::from_be_bytes(c[2..6].try_into().unwrap()) as u64;
-    let bits = u16::from_be_bytes([c[6], c[7]]);
-    let sample_rate = extended_to_u32(&c[8..18])
-        .ok_or_else(|| Error::Malformed("AIFF sample rate isn't a valid number".into()))?;
+    let raw = src.read_vec(l.comm.0, l.comm.1.min(4096))?;
+    let c = parse_comm(&raw, l.aifc)?;
 
-    let little_endian = if l.aifc {
-        match c.get(18..22) {
-            Some(b"NONE") | Some(b"twos") => false,
-            Some(b"sowt") => true,
-            Some(other) => {
-                return Err(Error::Unsupported(format!(
-                    "AIFF-C compression {:?}",
-                    String::from_utf8_lossy(other)
-                )));
-            }
-            None => return Err(Error::Malformed("AIFF-C COMM chunk is too short".into())),
-        }
-    } else {
-        false
-    };
-
-    let width = bits.div_ceil(8) as u32;
-    if channels == 0 || !(1..=4).contains(&width) {
+    let Some(width) = c.width() else {
+        let Encoding::Other(t) = c.encoding else {
+            unreachable!()
+        };
         return Err(Error::Unsupported(format!(
-            "AIFF with {channels} channels of {bits}-bit samples"
+            "AIFF-C compression {:?}",
+            String::from_utf8_lossy(&t)
+        )));
+    };
+    if c.channels == 0 || !(1..=8).contains(&width) {
+        return Err(Error::Unsupported(format!(
+            "AIFF with {} channels of {}-bit samples",
+            c.channels, c.bits
         )));
     }
-    let block = width as usize * channels as usize;
-    let shift = width * 8 - bits as u32;
+    let block = width as usize * c.channels as usize;
+    let len = l.ssnd.1.min(c.frames.saturating_mul(block as u64));
 
-    out.begin(Spec {
-        sample_rate,
-        channels,
-        bits,
-    });
-    let len = l.ssnd.1.min(frames.saturating_mul(block as u64));
-    src.visit(l.ssnd.0, len, block, |bytes| {
-        for s in bytes.chunks_exact(width as usize) {
-            out.push(pcm::signed(s, little_endian) >> shift);
+    match c.encoding {
+        Encoding::IntBig | Encoding::IntLittle => {
+            if width > 4 || c.bits == 0 {
+                return Err(Error::Unsupported(format!(
+                    "AIFF with {}-bit integer samples",
+                    c.bits
+                )));
+            }
+            let packed = Packed {
+                width: width as usize,
+                little_endian: c.encoding == Encoding::IntLittle,
+                unsigned: false,
+                shift: width * 8 - c.bits as u32,
+            };
+            out.begin(Spec {
+                sample_rate: c.sample_rate,
+                channels: c.channels,
+                bits: c.bits,
+                kind: Kind::Int,
+            });
+            src.visit(l.ssnd.0, len, block, |bytes| {
+                out.push_packed(bytes, packed);
+                Ok(())
+            })
         }
-        Ok(())
-    })
+        _ => {
+            out.begin(Spec {
+                sample_rate: c.sample_rate,
+                channels: c.channels,
+                bits: (width * 8) as u16,
+                kind: Kind::Float,
+            });
+            src.visit(l.ssnd.0, len, block, |bytes| {
+                out.push_floats_be(bytes, width as usize); // AIFF floats are big-endian
+                Ok(())
+            })
+        }
+    }
 }
