@@ -95,12 +95,9 @@ fn check_round_trip_and_tamper() {
 fn names_with_newlines_cant_forge_lines() {
     let dir = scratch("names");
     let p = pcm(2, 44100, 16, 100, 4);
-    // A name built to look like a second hash line once printed.
-    let evil = format!(
-        "x\nah1:stream:blake3:{}  {}",
-        "00".repeat(32),
-        dir.join("secret.wav").display()
-    );
+    // A name built to look like a second hash line once printed. It can't
+    // hold a slash, or it'd be a path into folders that aren't there.
+    let evil = format!("x\nah1:stream:blake3:{}  secret.wav", "00".repeat(32));
     std::fs::write(dir.join(&evil), wav(&p, WavOpts::default())).unwrap();
 
     let out = bin().arg("-r").arg(&dir).output().unwrap();
