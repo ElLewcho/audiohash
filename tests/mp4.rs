@@ -385,13 +385,7 @@ fn movie_with(
     }
     tweak(&mut offsets);
 
-    let mut mvhd = vec![0u8; 8];
-    mvhd.extend(movie_timescale.to_be_bytes());
-    mvhd.extend(0u32.to_be_bytes());
-    mvhd.extend([0, 1, 0, 0, 1, 0]);
-    mvhd.extend([0u8; 10 + 36 + 24]);
-    mvhd.extend((tracks.len() as u32 + 1).to_be_bytes());
-    let mut moov = full_box(b"mvhd", &mvhd);
+    let mut moov = mvhd(movie_timescale, tracks.len() as u32 + 1);
     for (t, o) in tracks.iter().zip(&offsets) {
         moov.extend(trak_box(t, o));
     }
@@ -399,8 +393,84 @@ fn movie_with(
     [ftyp, bx(b"mdat", &mdat), bx(b"moov", &moov)].concat()
 }
 
+fn mvhd(timescale: u32, next_track_id: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 8];
+    b.extend(timescale.to_be_bytes());
+    b.extend(0u32.to_be_bytes());
+    b.extend([0, 1, 0, 0, 1, 0]);
+    b.extend([0u8; 10 + 36 + 24]);
+    b.extend(next_track_id.to_be_bytes());
+    full_box(b"mvhd", &b)
+}
+
 fn movie(tracks: &[Trak]) -> Vec<u8> {
     movie_with(tracks, 1000, |_| {})
+}
+
+/// Rewrite the box at `path` (box types from the top level down, through
+/// plain container boxes) with `f`, and fix the sizes of the boxes around
+/// it. The builders put mdat before moov, so nothing inside moov moves the
+/// samples.
+fn edit_box(bytes: &[u8], path: &[&[u8; 4]], f: &dyn Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let mut pos = 0;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        if &bytes[pos + 4..pos + 8] == path[0] {
+            let this = &bytes[pos..pos + size];
+            let new = match path {
+                [_] => f(this),
+                _ => bx(path[0], &edit_box(&this[8..], &path[1..], f)),
+            };
+            return [&bytes[..pos], &new[..], &bytes[pos + size..]].concat();
+        }
+        pos += size;
+    }
+    panic!("no '{}' box", String::from_utf8_lossy(path[0]));
+}
+
+/// The box at `path`, twice in a row.
+fn twice(bytes: &[u8], path: &[&[u8; 4]]) -> Vec<u8> {
+    edit_box(bytes, path, &|b| [b, b].concat())
+}
+
+/// `child` added to the end of the box at `parent`.
+fn add_child(bytes: &[u8], parent: &[&[u8; 4]], child: &[u8]) -> Vec<u8> {
+    edit_box(bytes, parent, &|b| {
+        let mut v = [b, child].concat();
+        let size = v.len() as u32;
+        v[..4].copy_from_slice(&size.to_be_bytes());
+        v
+    })
+}
+
+const STBL: [&[u8; 4]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+
+fn elst_box(edits: &[(u32, i32)]) -> Vec<u8> {
+    let mut b = (edits.len() as u32).to_be_bytes().to_vec();
+    for (d, m) in edits {
+        b.extend(d.to_be_bytes());
+        b.extend(m.to_be_bytes());
+        b.extend(0x0001_0000u32.to_be_bytes());
+    }
+    full_box(b"elst", &b)
+}
+
+fn stts_box(runs: &[(u32, u32)]) -> Vec<u8> {
+    let mut b = (runs.len() as u32).to_be_bytes().to_vec();
+    for (n, d) in runs {
+        b.extend(n.to_be_bytes());
+        b.extend(d.to_be_bytes());
+    }
+    full_box(b"stts", &b)
+}
+
+#[track_caller]
+fn assert_refused_as_twice(bytes: &[u8], mode: Mode) {
+    let r = try_hash(bytes, mode);
+    assert!(
+        matches!(&r, Err(Error::Malformed(m)) if m.contains("two")),
+        "{r:?}"
+    );
 }
 
 // ---------------------------------------------------------------- audit fixes
@@ -649,19 +719,27 @@ fn repeated_chunks(entry: Vec<u8>, data: &[u8], sample_size: u32, n: u32, delta:
     [ftyp, mdat, bx(b"moov", &moov)].concat()
 }
 
+/// The quickest of three runs of `f`, so a busy machine can't fail a timing
+/// check.
+fn quickest(mut f: impl FnMut()) -> Duration {
+    (0..3)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
 /// F-12: the audit's 977 KiB file had us hash 62.5 GB (32 s in release).
 #[test]
 fn chunks_reusing_the_same_bytes_fail_fast() {
     let aac = aac_entry(128_000, 1, false, b"\0\0\0\0");
     let f = repeated_chunks(aac, &vec![0x5A; 500_000], 1000, 125_000, 1024);
     assert!(f.len() < 1 << 20);
-    let t = Instant::now();
-    assert_malformed(&f, Mode::Stream);
-    assert!(
-        t.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        t.elapsed()
-    );
+    let took = quickest(|| assert_malformed(&f, Mode::Stream));
+    assert!(took < Duration::from_millis(500), "{took:?}");
 
     // The same through PCM mode, where every repeat used to get decoded:
     // 20,000 offsets to one ALAC packet took 2.5 s.
@@ -674,13 +752,8 @@ fn chunks_reusing_the_same_bytes_fail_fast() {
         20_000,
         4096,
     );
-    let t = Instant::now();
-    assert_malformed(&f, Mode::Pcm);
-    assert!(
-        t.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        t.elapsed()
-    );
+    let took = quickest(|| assert_malformed(&f, Mode::Pcm));
+    assert!(took < Duration::from_millis(500), "{took:?}");
 }
 
 /// F-12: chunks that overlap at all are refused, in one track or across
@@ -908,4 +981,170 @@ fn channel_layout_counts() {
         stream(&aac_movie(quicktime_aac_entry(&wave, &[]))),
         stream(&aac_movie(quicktime_aac_entry(&wave_with(1), &[])))
     );
+}
+
+// ---------------------------------------------------------------- grade fixes
+
+/// symphonia reads a bare QuickTime `wave` box as an audio sample entry and
+/// plays it as the default track, whatever the handler says.
+#[test]
+fn wave_sample_entry_counts_as_audio() {
+    let approved = pcm(2, 44100, 16, 256 * 40, 65);
+    let base = movie(&[alac_trak(&approved)]);
+    let inner = bx(b"wave", &esds(&[0x12, 0x10], 128_000, 1));
+    let entry = sample_entry(b"wave", 2, 16, 44100, b"\0\0\0\0", &inner);
+    let mut hidden = trak(entry, aac_samples(40, 5), 44100, 1024);
+    hidden.hdlr = Some(*b"meta");
+    let x = movie(&[hidden, alac_trak(&approved)]);
+    assert_ne!(stream(&x), stream(&base));
+    // Two audio tracks, so there's no one right answer in PCM mode.
+    let r = try_hash(&x, Mode::Pcm);
+    assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+
+    // FFmpeg reads `ms` plus a WAV format tag as audio (0x55 is MP3)...
+    let mp3 = sample_entry(b"ms\0\x55", 2, 16, 44100, b"\0\0\0\0", &[]);
+    let mut mp3 = trak(mp3, aac_samples(40, 6), 44100, 1152);
+    mp3.hdlr = Some(*b"meta");
+    assert_ne!(stream(&movie(&[mp3, alac_trak(&approved)])), stream(&base));
+
+    // ...unless the handler says video, which keeps TechSmith's TSCC out.
+    let mut tscc = trak(bx(b"TSCC", &[0u8; 78]), aac_samples(10, 7), 600, 20);
+    tscc.hdlr = Some(*b"vide");
+    assert_eq!(stream(&movie(&[tscc, alac_trak(&approved)])), stream(&base));
+}
+
+/// mp4parse and FFmpeg use the last elst they find and we used the first, so
+/// a second one could cut playback short behind a no-op first one.
+#[test]
+fn second_edit_list_is_malformed() {
+    let p = pcm(2, 44100, 16, 256 * 200, 61); // about 1.16 s
+    let mut t = alac_trak(&p);
+    t.edits = vec![(1162, 0)]; // the whole track, so a no-op
+    let f = movie(&[t]);
+    assert_eq!(stream(&f), stream(&movie(&[alac_trak(&p)])));
+
+    let cut = elst_box(&[(250, 0)]);
+    let in_same_edts = add_child(&f, &[b"moov", b"trak", b"edts"], &cut);
+    let in_another_edts = add_child(&f, &[b"moov", b"trak"], &bx(b"edts", &cut));
+    for x in [in_same_edts, in_another_edts] {
+        assert_refused_as_twice(&x, Mode::Stream);
+        assert_refused_as_twice(&x, Mode::Pcm);
+    }
+}
+
+/// The same with mvhd: a timescale of 1 in the first makes the edit a no-op,
+/// and the 1000 in the second makes it 0.25 s.
+#[test]
+fn second_mvhd_is_malformed() {
+    let p = pcm(2, 44100, 16, 256 * 200, 62);
+    let mut t = alac_trak(&p);
+    t.edits = vec![(250, 0)];
+    let f = movie_with(&[t], 1, |_| {});
+    assert_eq!(stream(&f), stream(&movie(&[alac_trak(&p)])));
+    assert_refused_as_twice(&add_child(&f, &[b"moov"], &mvhd(1000, 2)), Mode::Stream);
+}
+
+/// symphonia plays a second stsz and stts pair, which here lists half the
+/// samples, and mp4parse reads a second stts.
+#[test]
+fn second_sample_table_is_malformed() {
+    let p = pcm(2, 44100, 16, 256 * 40, 64);
+    let f = movie(&[alac_trak(&p)]);
+    let packets = alac_packets(&p, 256);
+    let mut sizes = 0u32.to_be_bytes().to_vec();
+    sizes.extend(20u32.to_be_bytes());
+    for s in &packets[..20] {
+        sizes.extend((s.len() as u32).to_be_bytes());
+    }
+    let half_stsz = add_child(&f, &STBL, &full_box(b"stsz", &sizes));
+    let half = add_child(&half_stsz, &STBL, &stts_box(&[(20, 256)]));
+    for x in [half_stsz, half] {
+        assert_refused_as_twice(&x, Mode::Stream);
+        assert_refused_as_twice(&x, Mode::Pcm);
+    }
+
+    // A second stts on its own, under an edit list where it matters.
+    let mut t = alac_trak(&p);
+    t.edits = vec![(100, 2112)];
+    let edited = movie(&[t]);
+    let x = add_child(&edited, &STBL, &stts_box(&[(40, 1024)]));
+    assert_refused_as_twice(&x, Mode::Stream);
+}
+
+/// Every box we read, or a player reads, is refused when it's there twice,
+/// at every level from the top down to the sample tables.
+#[test]
+fn any_single_box_twice_is_malformed() {
+    let p = pcm(2, 44100, 16, 256 * 40, 66);
+    let mut t = alac_trak(&p);
+    t.edits = vec![(100, 2112)];
+    let f = movie(&[t]);
+    assert!(try_hash(&f, Mode::Stream).is_ok());
+
+    let above_stbl: [&[&[u8; 4]]; 11] = [
+        &[b"ftyp"],
+        &[b"moov"],
+        &[b"moov", b"mvhd"],
+        &[b"moov", b"trak", b"tkhd"],
+        &[b"moov", b"trak", b"edts"],
+        &[b"moov", b"trak", b"edts", b"elst"],
+        &[b"moov", b"trak", b"mdia"],
+        &[b"moov", b"trak", b"mdia", b"mdhd"],
+        &[b"moov", b"trak", b"mdia", b"hdlr"],
+        &[b"moov", b"trak", b"mdia", b"minf"],
+        &STBL,
+    ];
+    let mut paths: Vec<Vec<&[u8; 4]>> = above_stbl.iter().map(|p| p.to_vec()).collect();
+    for kind in [b"stsd", b"stts", b"stsc", b"stsz", b"stco"] {
+        paths.push([STBL.as_slice(), &[kind]].concat());
+    }
+    for path in &paths {
+        let x = twice(&f, path);
+        assert_refused_as_twice(&x, Mode::Stream);
+        assert_refused_as_twice(&x, Mode::Pcm);
+    }
+
+    // We don't read ctts, but players time samples with it. One's fine.
+    let ctts = full_box(b"ctts", &[0, 0, 0, 1, 0, 0, 0, 40, 0, 0, 0, 0]);
+    let with_ctts = add_child(&f, &STBL, &ctts);
+    assert_eq!(stream(&with_ctts), stream(&f));
+    assert_refused_as_twice(&add_child(&with_ctts, &STBL, &ctts), Mode::Stream);
+
+    // stz2 and co64 are the other ways of writing stsz and stco.
+    let stz2 = full_box(b"stz2", &[0, 0, 0, 8, 0, 0, 0, 0]);
+    let co64 = full_box(b"co64", &0u32.to_be_bytes());
+    for extra in [stz2, co64] {
+        assert_refused_as_twice(&add_child(&f, &STBL, &extra), Mode::Stream);
+    }
+}
+
+/// Boxes that are allowed to repeat still can, and a QuickTime data handler
+/// in minf isn't a second media handler.
+#[test]
+fn repeatable_boxes_still_hash() {
+    let p = pcm(2, 44100, 16, 256 * 40, 67);
+    let f = movie(&[alac_trak(&p)]);
+    let free = bx(b"free", &[0u8; 16]);
+    let mut g = add_child(&f, &[b"moov"], &free);
+    g = add_child(&g, &[b"moov"], &bx(b"skip", &[0u8; 4]));
+    g = add_child(&g, &[b"moov"], &free);
+    g = add_child(
+        &g,
+        &[b"moov", b"trak"],
+        &bx(b"udta", &[free.clone(), free.clone()].concat()),
+    );
+    g = add_child(&g, &STBL, &free);
+    g = add_child(&g, &STBL, &free);
+    let mut dhlr = b"dhlralis".to_vec();
+    dhlr.extend([0u8; 13]);
+    g = add_child(
+        &g,
+        &[b"moov", b"trak", b"mdia", b"minf"],
+        &full_box(b"hdlr", &[[0u8; 4].as_slice(), &dhlr].concat()),
+    );
+    g.extend(bx(b"mdat", &[0u8; 8]));
+    g.extend(&free);
+    g.extend(&free);
+    assert_eq!(stream(&g), stream(&f));
+    assert_eq!(h(&g, Mode::Pcm), h(&f, Mode::Pcm));
 }
