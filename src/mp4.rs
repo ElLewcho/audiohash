@@ -17,8 +17,10 @@
 //! A track is audio if its handler is `soun` or its sample entry is an audio
 //! codec. Players go by the sample entry, so a `meta` track holding AAC still
 //! gets played by some of them. Anything players could read two ways, like a
-//! second sample description, a second `esds` or two chunks sharing bytes, is
-//! `Malformed`: I'd rather refuse the file than hash one reading of it.
+//! second sample description, a second copy of any box there should only be
+//! one of (`mvhd`, `elst`, `stts`, `stsz`, `esds` and so on) or two chunks
+//! sharing bytes, is `Malformed`: I'd rather refuse the file than hash one
+//! reading of it.
 //!
 //! Bitrate fields, buffer sizes, vendor codes and `btrt` boxes are muxer
 //! bookkeeping and don't count. Neither does iTunes' `iTunSMPB`: it's a tag,
@@ -87,19 +89,37 @@ fn atoms<R: Read + Seek>(src: &mut Source<R>, start: u64, end: u64) -> Result<Ve
     Ok(out)
 }
 
+/// Whether there's a box of `kind` in `list`, for boxes that can repeat.
 fn find(list: &[Atom], kind: &[u8; 4]) -> Option<Atom> {
     list.iter().find(|a| &a.kind == kind).copied()
 }
 
+/// The box of `kind` in `list`, if there is one. Two of them where the spec
+/// allows one is `Malformed`, because players don't agree on which counts.
+/// FFmpeg and mp4parse mostly take the last one, and we'd take the first.
+fn one(list: &[Atom], kind: &[u8; 4]) -> Result<Option<Atom>> {
+    let mut found = list.iter().filter(|a| &a.kind == kind);
+    let first = found.next().copied();
+    if found.next().is_some() {
+        return Err(Error::Malformed(format!(
+            "MP4 has two '{}' boxes where there should be one",
+            fourcc(kind)
+        )));
+    }
+    Ok(first)
+}
+
+/// The child of `parent` of `kind`, refusing a second one (see [`one`]).
 fn child<R: Read + Seek>(
     src: &mut Source<R>,
     parent: Atom,
     kind: &[u8; 4],
 ) -> Result<Option<Atom>> {
-    Ok(find(&atoms(src, parent.body, parent.end)?, kind))
+    one(&atoms(src, parent.body, parent.end)?, kind)
 }
 
-/// Follow a path of boxes down from `parent`.
+/// Follow a path of boxes down from `parent`, refusing a second box of the
+/// same kind at any level.
 fn path<R: Read + Seek>(
     src: &mut Source<R>,
     parent: Atom,
@@ -149,20 +169,38 @@ struct Track {
     stbl: Atom,
 }
 
-/// Sample entries that hold audio. A track with one of these is audio
-/// whatever its handler says.
+/// Sample entries that hold audio: everything FFmpeg's or symphonia's MP4
+/// demuxer reads as audio, and the ISO ones. A track with one of these is
+/// audio whatever its handler says, because symphonia doesn't look at the
+/// handler at all.
 const AUDIO_ENTRIES: &[&[u8; 4]] = &[
-    b"mp4a", b"alac", b"fLaC", b"Opus", b".mp3", b"ac-3", b"ec-3", b"ac-4", b"lpcm", b"sowt",
-    b"twos", b"raw ", b"NONE", b"in24", b"in32", b"fl32", b"fl64", b"ulaw", b"alaw", b"ima4",
-    b"samr", b"sawb", b"mha1", b"mhm1", b"dtsc", b"dtsh", b"dtsl", b"dtse",
+    // AAC, ALAC, FLAC, Opus and MPEG audio
+    b"mp4a", b"alac", b"fLaC", b"Opus", b"opus", b".mp1", b".mp2", b".mp3", b"mp3 ",
+    // Dolby, DTS, MPEG-H and Apple's APAC
+    b"ac-3", b"sac3", b"ec-3", b"ac-4", b"mlpa", b"dtsc", b"dtsh", b"dtsl", b"dtse", b"DTS ",
+    b"mha1", b"mha2", b"mhm1", b"mhm2", b"apac", // PCM
+    b"lpcm", b"sowt", b"twos", b"raw ", b"NONE", b"in24", b"in32", b"42ni", b"23ni", b"fl32",
+    b"fl64", b"ulaw", b"alaw", b"ipcm", b"fpcm",
+    // Speech codecs and old QuickTime ones
+    b"ima4", b"samr", b"sawb", b"sevc", b"ssmv", b"sqcp", b"Qclp", b"Qclq", b"QDM2", b"QDMC",
+    b"MAC3", b"MAC6", b"agsm", b"ilbc", b"nmos", b"NELL", b"vdva", b"dvca", b"spex", b"SPXN",
+    b"vorb",
+    // symphonia reads a bare QuickTime `wave` box as a sample entry, taking
+    // the codec from the `esds` inside it.
+    b"wave",
 ];
 
 /// Encrypted audio entries. They're audio too, so a track holding one comes
 /// back as unsupported rather than getting skipped.
 const ENCRYPTED_ENTRIES: &[&[u8; 4]] = &[b"enca", b"drms"];
 
-fn is_audio_entry(kind: &[u8; 4]) -> bool {
-    AUDIO_ENTRIES.contains(&kind) || ENCRYPTED_ENTRIES.contains(&kind)
+/// Whether a sample entry holds audio. On top of the list, FFmpeg reads `ms`
+/// or `TS` followed by a WAV format tag as audio, unless the handler says
+/// video (that keeps TechSmith's `TSCC` video out).
+fn is_audio_entry(kind: &[u8; 4], video_handler: bool) -> bool {
+    AUDIO_ENTRIES.contains(&kind)
+        || ENCRYPTED_ENTRIES.contains(&kind)
+        || (!video_handler && matches!(&kind[..2], b"ms" | b"TS"))
 }
 
 struct Movie {
@@ -175,14 +213,17 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
     if find(&top, b"moof").is_some() {
         return Err(Error::Unsupported("fragmented MP4".into()));
     }
-    let moov = find(&top, b"moov").ok_or_else(|| Error::Malformed("MP4 has no moov box".into()))?;
+    // We don't read ftyp, but FFmpeg's brand check decides how it reads a
+    // QuickTime sound description.
+    one(&top, b"ftyp")?;
+    let moov = one(&top, b"moov")?.ok_or_else(|| Error::Malformed("MP4 has no moov box".into()))?;
     let boxes = atoms(src, moov.body, moov.end)?;
     if find(&boxes, b"mvex").is_some() {
         return Err(Error::Unsupported("fragmented MP4".into()));
     }
 
     let mvhd =
-        find(&boxes, b"mvhd").ok_or_else(|| Error::Malformed("MP4 has no mvhd box".into()))?;
+        one(&boxes, b"mvhd")?.ok_or_else(|| Error::Malformed("MP4 has no mvhd box".into()))?;
     let b = read_body(src, mvhd, 32)?;
     let timescale = match b.first() {
         Some(1) => be32(&b, 20),
@@ -192,13 +233,16 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
 
     let mut tracks = Vec::new();
     for trak in boxes.iter().filter(|a| &a.kind == b"trak") {
-        let Some(mdia) = child(src, *trak, b"mdia")? else {
+        let kids = atoms(src, trak.body, trak.end)?;
+        let Some(mdia) = one(&kids, b"mdia")? else {
             continue;
         };
-        let sound = match child(src, mdia, b"hdlr")? {
-            Some(hdlr) => read_body(src, hdlr, 12)?.get(8..12) == Some(b"soun".as_slice()),
-            None => false,
+        let handler = match child(src, mdia, b"hdlr")? {
+            Some(hdlr) => read_body(src, hdlr, 12)?.get(8..12).map(<[u8]>::to_vec),
+            None => None,
         };
+        let sound = handler.as_deref() == Some(b"soun".as_slice());
+        let video = handler.as_deref() == Some(b"vide".as_slice());
         let stbl = path(src, mdia, &[b"minf", b"stbl"])?;
         let stsd = match stbl {
             Some(stbl) => child(src, stbl, b"stsd")?,
@@ -210,9 +254,11 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
         };
         // Any entry counts here, not just the first, because a player can
         // switch descriptions per chunk. Below, more than one is refused.
-        if !sound && !entries.iter().any(|e| is_audio_entry(&e.kind)) {
+        if !sound && !entries.iter().any(|e| is_audio_entry(&e.kind, video)) {
             continue;
         }
+        // Players read tkhd, even though we don't.
+        one(&kids, b"tkhd")?;
         let stbl = stbl.ok_or_else(|| short("stbl"))?;
         let stsd = stsd.ok_or_else(|| short("stsd"))?;
         let declared = be32(&read_body(src, stsd, 8)?, 4).ok_or_else(|| short("stsd"))?;
@@ -240,7 +286,11 @@ fn movie<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Movie> {
         .ok_or_else(|| short("mdhd"))?;
 
         let mut edits = Vec::new();
-        if let Some(elst) = path(src, *trak, &[b"edts", b"elst"])? {
+        let elst = match one(&kids, b"edts")? {
+            Some(edts) => child(src, edts, b"elst")?,
+            None => None,
+        };
+        if let Some(elst) = elst {
             let b = read_body(src, elst, 1 << 20)?;
             let v1 = b.first() == Some(&1);
             let count = be32(&b, 4).ok_or_else(|| short("elst"))? as usize;
@@ -598,8 +648,19 @@ impl Samples {
 
 fn samples<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Samples> {
     let boxes = atoms(src, stbl.body, stbl.end)?;
+    // One of each table. stsz and stz2 are two ways of writing the same one,
+    // and so are stco and co64, so both of a pair is two tables as well. We
+    // don't read ctts, but players time samples with it.
+    let (stsz, stz2) = (one(&boxes, b"stsz")?, one(&boxes, b"stz2")?);
+    let (stco, co64) = (one(&boxes, b"stco")?, one(&boxes, b"co64")?);
+    one(&boxes, b"ctts")?;
+    if (stsz.is_some() && stz2.is_some()) || (stco.is_some() && co64.is_some()) {
+        return Err(Error::Malformed(
+            "MP4 track has two sample size or chunk offset tables".into(),
+        ));
+    }
 
-    let (sizes, count) = if let Some(stsz) = find(&boxes, b"stsz") {
+    let (sizes, count) = if let Some(stsz) = stsz {
         let b = read_body(src, stsz, 12)?;
         let size = be32(&b, 4).ok_or_else(|| short("stsz"))?;
         let count = be32(&b, 8).ok_or_else(|| short("stsz"))? as u64;
@@ -616,7 +677,7 @@ fn samples<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Samples> {
                 .collect();
             (Sizes::Table(t), count)
         }
-    } else if let Some(stz2) = find(&boxes, b"stz2") {
+    } else if let Some(stz2) = stz2 {
         let b = read_body(src, stz2, 12)?;
         let field = *b.get(7).ok_or_else(|| short("stz2"))? as u64;
         let count = be32(&b, 8).ok_or_else(|| short("stz2"))? as u64;
@@ -640,7 +701,7 @@ fn samples<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Samples> {
         return Err(Error::Malformed("MP4 track has no sample sizes".into()));
     };
 
-    let offsets: Vec<u64> = if let Some(stco) = find(&boxes, b"stco") {
+    let offsets: Vec<u64> = if let Some(stco) = stco {
         let b = read_body(src, stco, 8)?;
         let n = be32(&b, 4).ok_or_else(|| short("stco"))? as u64;
         if n * 4 > stco.len().saturating_sub(8) {
@@ -650,7 +711,7 @@ fn samples<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Samples> {
             .chunks_exact(4)
             .map(|c| u32::from_be_bytes(c.try_into().unwrap()) as u64)
             .collect()
-    } else if let Some(co64) = find(&boxes, b"co64") {
+    } else if let Some(co64) = co64 {
         let b = read_body(src, co64, 8)?;
         let n = be32(&b, 4).ok_or_else(|| short("co64"))? as u64;
         if n * 8 > co64.len().saturating_sub(8) {
@@ -664,7 +725,7 @@ fn samples<R: Read + Seek>(src: &mut Source<R>, stbl: Atom) -> Result<Samples> {
         return Err(Error::Malformed("MP4 track has no chunk offsets".into()));
     };
 
-    let stsc = find(&boxes, b"stsc").ok_or_else(|| short("stsc"))?;
+    let stsc = one(&boxes, b"stsc")?.ok_or_else(|| short("stsc"))?;
     let b = read_body(src, stsc, 8)?;
     let n = be32(&b, 4).ok_or_else(|| short("stsc"))? as u64;
     if n * 12 > stsc.len().saturating_sub(8) {
