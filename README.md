@@ -79,7 +79,7 @@ It hashes files on every CPU at once and prints them in the order given. When it
 | WAV, RF64, WAVE_FORMAT_EXTENSIBLE | every chunk apart from `fmt ` and `data`, and the `fmt ` fields that are only bookkeeping, like the byte rate | integer 8 to 32 bit, float 32 and 64 bit |
 | AIFF, AIFF-C | every chunk apart from `COMM`, `SSND` and `CHAN`, plus the compression name | integer 1 to 32 bit, float 32 and 64 bit |
 | FLAC | every metadata block apart from STREAMINFO, the MD5 and frame size stats in STREAMINFO, and ID3 tags stuck on either end | yes |
-| MP3 (MPEG 1, 2 and 2.5, layers I to III) | ID3v2, ID3v1, APE and Lyrics3 tags, and the Xing/Info/VBRI frame apart from LAME's gapless values and the frame count | no |
+| MP3 (MPEG 1, 2 and 2.5, layers I to III) | ID3v2, ID3v1, APE and Lyrics3 tags, and the Xing/Info/VBRI frame apart from LAME's gapless values and a frame count that doesn't match the file | no |
 | Ogg Vorbis, Opus and FLAC | comment headers, how packets are split into pages, serial numbers, and Skeleton and video streams | FLAC |
 | MP4/M4A: AAC, ALAC, FLAC, Opus | tags (`ilst`), where the boxes sit, how samples are grouped into chunks, sample timing when there's no edit list, and bitrate stats | ALAC and FLAC |
 
@@ -121,7 +121,7 @@ iTunes also writes gapless info into an `iTunSMPB` tag, and players that read it
 Before the first release I had the code audited for ways to make two files that play differently hash the same. Everything it found is fixed, and each one has a test in `tests/hostile.rs`, `tests/mp4.rs` or `tests/ogg.rs`. The rules that came out of it:
 
 - Nothing that could be audio gets skipped. Players find MP3 frames by looking for sync words and FLAC decoders skip junk until they find a frame, so a tag at the end of a file only gets skipped if its whole structure holds together, and a tag with audio hidden in it is an error. Bytes between an MP3's ID3v2 tag and its first frame count if a frame header turns up in them. All of an AIFF's sound data counts, whatever its frame count says. So does every MP4 track that holds audio, whatever its handler says, and every Ogg stream that isn't known to be something else.
-- Where players read a file in different ways, it's an error rather than a guess. That covers things like an empty WAV `data` chunk with more file after it (FFmpeg plays the rest, other players don't), a second `fmt `, `data`, `COMM` or `SSND` chunk, a second MP4 sample description or codec config, and MP4 chunks that overlap.
+- Where players read a file in different ways, it's an error rather than a guess. That covers things like an empty WAV `data` chunk with more file after it (FFmpeg plays the rest, other players don't), WAV chunks that line up differently depending on whether the pad byte after an odd-sized chunk is skipped, a second `fmt `, `data`, `COMM` or `SSND` chunk, a second copy of any MP4 box that should only be there once, MP4 chunks that overlap, and an Ogg end page that says the audio stops sooner than its last audio page does.
 - Stream mode counts the speaker layout. PCM mode compares samples, so it doesn't.
 
 ## Hashes you can store
@@ -130,7 +130,7 @@ Hashes are meant to live in a database, so they need to stay put. Every one star
 
 - Stream mode hashes a label (`audiohash/1/stream/<format>`), then each piece that matters with its length in front, so two pieces can't run into each other.
 - PCM mode boils everything down to the sample rate, channel count, real bit depth, whether the samples are integers or floats, then the samples. Integers go in as right-justified little-endian `i32`, and floats as their own bits. That's why a 20-bit recording in 24-bit WAV slots matches the same recording as a 20-bit FLAC. If the bits below the real bit depth aren't all zero, though, players hear them, so then the whole container counts. Bit depth and sample rate count as part of the audio, so a 16-bit and a 24-bit copy won't match.
-- An MP3's header frame only counts through LAME's encoder delay and padding, because those change what a gapless player outputs, and the frame count next to them, which FFmpeg uses to find where the end padding starts. I read them whenever the header says it's from LAME or FFmpeg (`Lavf`/`Lavc`), whatever the version, because that's when players apply them, and only on Layer III. That header lives inside the first MP3 frame, so it's part of the stream and not an ID3 tag.
+- An MP3's header frame only counts through LAME's encoder delay and padding, because those change what a gapless player outputs, and through its frame count if that doesn't match the frames in the file, because gapless players stop where it says. A count that matches changes nothing, so stripping the header frame from a file without a LAME tag leaves the hash alone. I read LAME's values whenever the header says it's from LAME or FFmpeg (`Lavf`/`Lavc`), whatever the version, because that's when players apply them, and only on Layer III. That header lives inside the first MP3 frame, so it's part of the stream and not an ID3 tag.
 
 BLAKE3 is the default because it's quick. SHA-256 is there for when something else needs to check the hash.
 

@@ -75,7 +75,21 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
             b"data" => data = Some((body, clamped)),
             _ => {}
         }
-        pos = body.saturating_add(size);
+        pos = body.saturating_add(size).saturating_add(size & 1);
+    }
+
+    // RIFF puts a pad byte after an odd-sized chunk, and most players skip
+    // it, but some readers (hound, for one) don't. An honest file sends a
+    // walk that forgets the pad into junk, where it finds nothing. If it finds
+    // a different fmt or data chunk instead, the file reads two ways.
+    let (unpadded_fmt, unpadded_data) = first_chunks_without_pad(src, start + 12)?;
+    let differs = |found: Option<u64>, ours: Option<(u64, u64)>| {
+        found.is_some_and(|f| Some(f) != ours.map(|(body, _)| body))
+    };
+    if differs(unpadded_fmt, fmt) || differs(unpadded_data, data) {
+        return Err(Error::Malformed(
+            "WAV chunks line up differently depending on whether the pad byte after an odd-sized chunk is skipped".into(),
+        ));
     }
 
     // FFmpeg plays every data chunk in the file, one after another, and
@@ -95,6 +109,28 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
         fmt: fmt.ok_or_else(|| Error::Malformed("WAV has no fmt chunk".into()))?,
         data: data.ok_or_else(|| Error::Malformed("WAV has no data chunk".into()))?,
     })
+}
+
+/// Walk the chunks from `pos` the way a reader that ignores pad bytes would,
+/// and say where it finds the first `fmt ` and `data` bodies.
+fn first_chunks_without_pad<R: Read + Seek>(
+    src: &mut Source<R>,
+    mut pos: u64,
+) -> Result<(Option<u64>, Option<u64>)> {
+    let end = src.len();
+    let mut fmt = None;
+    while pos.saturating_add(8) <= end {
+        let mut h = [0u8; 8];
+        src.read_exact_at(pos, &mut h)?;
+        match &h[0..4] {
+            b"fmt " if fmt.is_none() => fmt = Some(pos + 8),
+            b"data" => return Ok((fmt, Some(pos + 8))),
+            _ => {}
+        }
+        let size = u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64;
+        pos = (pos + 8).saturating_add(size);
+    }
+    Ok((fmt, None))
 }
 
 /// Walk the chunks from `pos` to the end of the file. Is one of them `data`?

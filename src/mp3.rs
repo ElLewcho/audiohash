@@ -72,8 +72,9 @@ fn parse_fixed(b: &[u8]) -> Option<(Version, u8, u32)> {
         _ => return None,
     };
     let rate_index = ((b[2] >> 2) & 3) as usize;
-    // Reserved sample rate, reserved emphasis.
-    if rate_index == 3 || b[3] & 3 == 2 {
+    // Reserved sample rate. (The emphasis bits don't matter: players ignore
+    // them, the reserved value included, so a frame with it still plays.)
+    if rate_index == 3 {
         return None;
     }
     let sample_rate = match version {
@@ -228,8 +229,10 @@ pub(crate) struct LameTag {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InfoFrame {
     pub lame: Option<LameTag>,
-    /// The frame count from a Xing/Info header, if it has one.
+    /// The frame count from a Xing/Info or VBRI header, if it has one.
     pub frames: Option<u32>,
+    /// VBRI's frame count includes the header frame itself. Xing's doesn't.
+    pub counts_itself: bool,
 }
 
 /// Read the 36-byte LAME tag. The delay and padding count whenever the
@@ -271,15 +274,23 @@ fn parse_info_frame(frame: &[u8], h: &FrameHeader) -> Option<InfoFrame> {
             }
         }
         let lame = frame.get(p..p + 36).and_then(lame_tag);
-        return Some(InfoFrame { lame, frames });
+        return Some(InfoFrame {
+            lame,
+            frames,
+            counts_itself: false,
+        });
     }
 
     // Fraunhofer's VBRI header always sits 32 bytes after the frame header,
-    // followed by a version number that's always 1.
+    // followed by a version number that's always 1, then the delay, quality,
+    // byte count and frame count.
     if frame.get(36..40) == Some(&b"VBRI"[..]) && frame.get(40..42) == Some(&[0, 1][..]) {
         return Some(InfoFrame {
             lame: None,
-            frames: None,
+            frames: frame
+                .get(50..54)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap())),
+            counts_itself: true,
         });
     }
     None
@@ -289,22 +300,53 @@ fn parse_info_frame(frame: &[u8], h: &FrameHeader) -> Option<InfoFrame> {
 /// hashed as its own length-prefixed section; a file with no info frame
 /// contributes an empty section.
 ///
-/// The frame decodes to silence, so it's mostly bookkeeping: frame counts,
-/// a seek table, and ReplayGain fields that tools like mp3gain rewrite in
-/// place. Only LAME's encoder delay and padding change what a gapless player
-/// outputs, so they count, and so does the frame count when they're there:
-/// FFmpeg uses it to work out where the end padding starts. Frames without a
-/// LAME tag contribute nothing, which also makes a file hash the same whether
-/// or not the header frame was stripped.
+/// The frame decodes to silence, so it's mostly bookkeeping: a seek table,
+/// a byte count, and ReplayGain fields that tools like mp3gain rewrite in
+/// place. What does change the output is LAME's encoder delay and padding,
+/// and a frame count that's wrong, because gapless players stop where it
+/// says. So those count, after a byte saying which of them are there. (The
+/// caller drops a frame count that matches the frames in the file.) A header
+/// frame with neither contributes nothing, which also makes a file hash the
+/// same whether or not that frame was stripped.
 fn info_frame_bytes(info: &InfoFrame) -> Vec<u8> {
-    let Some(lame) = &info.lame else {
+    let mut v = vec![info.lame.is_some() as u8 | (info.frames.is_some() as u8) << 1];
+    if v[0] == 0 {
         return Vec::new();
-    };
-    let mut v = [lame.delay.to_le_bytes(), lame.padding.to_le_bytes()].concat();
+    }
+    if let Some(lame) = &info.lame {
+        v.extend(lame.delay.to_le_bytes());
+        v.extend(lame.padding.to_le_bytes());
+    }
     if let Some(frames) = info.frames {
         v.extend(frames.to_le_bytes());
     }
     v
+}
+
+/// How many whole frames run back to back from `pos` to `end`? `None` if
+/// something that isn't a frame turns up first. A last frame that's been cut
+/// short doesn't count, and isn't a problem.
+fn frames_to_end<R: Read + Seek>(
+    src: &mut Source<R>,
+    mut pos: u64,
+    end: u64,
+) -> io::Result<Option<u64>> {
+    let mut n = 0;
+    while pos < end {
+        let mut b = [0u8; 4];
+        if src.read_upto(pos, &mut b)? < 4 || end - pos < 4 {
+            return Ok(None);
+        }
+        let Some(h) = FrameHeader::parse(&b) else {
+            return Ok(None);
+        };
+        pos += h.frame_len();
+        if pos > end {
+            break;
+        }
+        n += 1;
+    }
+    Ok(Some(n))
 }
 
 /// Could a player find a frame anywhere in `[from, to)`? Any MPEG audio header
@@ -356,7 +398,18 @@ pub(crate) fn stream<R: Read + Seek>(
     let frame = src.read_vec(first, len)?;
 
     let (info, audio_start) = match parse_info_frame(&frame, &h) {
-        Some(info) => (info_frame_bytes(&info), first + len),
+        Some(mut info) => {
+            // A frame count that matches the file changes nothing a player
+            // does, so it doesn't count, and the header frame can still be
+            // stripped without changing the hash.
+            if let Some(count) = info.frames {
+                let there = frames_to_end(src, first + len, end)?;
+                if there.map(|n| n + info.counts_itself as u64) == Some(count as u64) {
+                    info.frames = None;
+                }
+            }
+            (info_frame_bytes(&info), first + len)
+        }
         None => (Vec::new(), first),
     };
     // Usually nothing, or zero padding a tagger left behind. If a player

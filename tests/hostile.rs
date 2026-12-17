@@ -147,6 +147,74 @@ fn mp3_xing_frame_count_counts_next_to_gapless_values() {
     assert_ne!(stream(&a), stream(&b));
 }
 
+/// The same frames with the reserved emphasis value. Players ignore the
+/// emphasis bits, so they still play.
+fn reserved_emphasis(frames: &[u8]) -> Vec<u8> {
+    let mut v = frames.to_vec();
+    for at in (0..v.len()).step_by(MP3_FRAME) {
+        v[at + 3] = (v[at + 3] & !3) | 2;
+    }
+    v
+}
+
+#[test]
+fn mp3_frames_with_the_reserved_emphasis_still_count() {
+    let hidden = reserved_emphasis(&mp3_frames(5, 7));
+    let tail = apev2_bytes("Cover Art (Front)", &hidden);
+    assert!(refused(&mp3_base(&tail), Mode::Stream));
+
+    let prefix = reserved_emphasis(&mp3_frames(40, 100));
+    let attack = mp3(&LameOpts::default(), &prefix, &mp3_frames(30, 42), &[]);
+    assert_ne!(stream(&attack), stream(&mp3_base(&[])));
+}
+
+/// An MP3 with an ID3v2 tag, maybe a header frame, then the audio.
+fn mp3_with_header_frame(info: &[u8], audio: &[u8]) -> Vec<u8> {
+    let mut v = id3v2_frames(&[(b"TIT2", id3_text("A title"))]);
+    v.extend(info);
+    v.extend(audio);
+    v
+}
+
+/// A Fraunhofer VBRI header frame claiming `frames` frames.
+fn vbri_frame(frames: u32) -> Vec<u8> {
+    let mut f = mp3_frames(1, 0)[..4].to_vec();
+    f.extend([0u8; 32]); // side info
+    f.extend(b"VBRI");
+    f.extend([0, 1]); // version
+    f.extend([0u8; 4]); // delay, quality
+    f.extend(((frames as usize * MP3_FRAME) as u32).to_be_bytes());
+    f.extend(frames.to_be_bytes());
+    f.resize(MP3_FRAME, 0);
+    f
+}
+
+#[test]
+fn mp3_frame_count_only_counts_when_its_wrong() {
+    // Gapless players stop where the count says. A count that matches the
+    // frames changes nothing, so the header frame can still be stripped.
+    let audio = mp3_frames(30, 42);
+    let stripped = stream(&mp3_with_header_frame(&[], &audio));
+    let xing = |frames| {
+        lame_frame(&LameOpts {
+            frames,
+            encoder: *b"GOGO-3.13",
+            ..Default::default()
+        })
+    };
+    assert_eq!(stream(&mp3_with_header_frame(&xing(30), &audio)), stripped);
+    assert_ne!(stream(&mp3_with_header_frame(&xing(3), &audio)), stripped);
+    // VBRI counts the header frame too.
+    assert_eq!(
+        stream(&mp3_with_header_frame(&vbri_frame(31), &audio)),
+        stripped
+    );
+    assert_ne!(
+        stream(&mp3_with_header_frame(&vbri_frame(3), &audio)),
+        stripped
+    );
+}
+
 // ---------- FLAC ----------
 
 /// A FLAC file of 10 frames, and the 30 frames that would carry it on.
@@ -190,7 +258,159 @@ fn flac_frames_inside_a_real_tag_are_refused() {
     assert_eq!(pcm_hash(&art), pcm_hash(&file));
 }
 
+#[derive(Default)]
+struct Bits {
+    out: Vec<u8>,
+    acc: u8,
+    n: u32,
+}
+
+impl Bits {
+    fn put(&mut self, v: u64, bits: u32) {
+        for i in (0..bits).rev() {
+            self.acc = self.acc << 1 | ((v >> i) & 1) as u8;
+            self.n += 1;
+            if self.n == 8 {
+                self.out.push(self.acc);
+                (self.acc, self.n) = (0, 0);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        while self.n != 0 {
+            self.put(0, 1);
+        }
+        self.out
+    }
+}
+
+fn flac_crc8(data: &[u8]) -> u8 {
+    data.iter().fold(0u8, |mut c, &x| {
+        c ^= x;
+        for _ in 0..8 {
+            c = if c & 0x80 != 0 { c << 1 ^ 0x07 } else { c << 1 };
+        }
+        c
+    })
+}
+
+fn flac_crc16(data: &[u8]) -> u16 {
+    data.iter().fold(0u16, |mut c, &x| {
+        c ^= (x as u16) << 8;
+        for _ in 0..8 {
+            c = if c & 0x8000 != 0 {
+                c << 1 ^ 0x8005
+            } else {
+                c << 1
+            };
+        }
+        c
+    })
+}
+
+/// A frame header for flac_pieces' stream: 64 samples, 44.1 kHz, two
+/// independent channels, 16 bits.
+fn flac_frame_header(number: u8) -> Vec<u8> {
+    let mut head = vec![0xFF, 0xF8, 0x69, 0x18, number & 0x7F, 63];
+    head.push(flac_crc8(&head));
+    head
+}
+
+/// A valid frame whose residuals use Rice escape codes (raw values), which
+/// claxon can't decode but other players can.
+fn escape_coded_frame(number: u8, seed: u64) -> Vec<u8> {
+    let mut frame = flac_frame_header(number);
+    let mut b = Bits::default();
+    for channel in 0..2 {
+        b.put(0b0001_0000, 8); // FIXED, order 0, no wasted bits
+        b.put(0, 2); // 4-bit Rice parameters
+        b.put(0, 4); // one partition
+        b.put(0b1111, 4); // escape: raw values follow
+        b.put(16, 5); // 16 bits each
+        for s in pseudo_random_bytes(128, seed * 2 + channel).chunks(2) {
+            b.put(u16::from_be_bytes([s[0], s[1]]) as u64, 16);
+        }
+    }
+    frame.extend(b.finish());
+    let crc = flac_crc16(&frame);
+    frame.extend(crc.to_be_bytes());
+    frame
+}
+
+#[test]
+fn flac_frames_claxon_cant_decode_inside_a_tag_are_refused() {
+    let (file, _) = flac_pieces();
+    let frames: Vec<u8> = (0..20)
+        .flat_map(|i| escape_coded_frame(10 + i, i as u64))
+        .collect();
+    let mut x = file.clone();
+    x.extend(apev2_bytes("Cover Art (Front)", &frames));
+    assert!(refused(&x, Mode::Stream));
+    assert!(refused(&x, Mode::Pcm));
+}
+
+#[test]
+fn flac_tags_full_of_frame_headers_are_refused_quickly() {
+    // Checking each one costs a decode, so there's a limit.
+    let (file, _) = flac_pieces();
+    let mut junk = Vec::new();
+    for i in 0..2000 {
+        junk.extend(flac_frame_header(i as u8));
+        junk.extend([0u8; 100]);
+    }
+    let mut x = file.clone();
+    x.extend(apev2_bytes("Cover Art (Front)", &junk));
+    let t = std::time::Instant::now();
+    assert!(refused(&x, Mode::Stream));
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
 // ---------- WAV ----------
+
+#[test]
+fn wav_pad_byte_after_an_odd_chunk_is_skipped() {
+    let p = pcm(2, 44100, 16, 1000, 1);
+    let plain = wav(&p, WavOpts::default());
+    let odd = wav(
+        &p,
+        WavOpts {
+            before: &[(b"junk", b"odd")],
+            ..Default::default()
+        },
+    );
+    assert_eq!(stream(&odd), stream(&plain));
+    assert_eq!(pcm_hash(&odd), pcm_hash(&plain));
+}
+
+#[test]
+fn wav_chunks_that_line_up_two_ways_are_refused() {
+    // A 3-byte chunk with no pad byte after it. A reader that skips the pad
+    // finds a data chunk inside the one a reader that doesn't skip it finds.
+    let plain = wav(&pcm(2, 44100, 16, 1000, 1), WavOpts::default());
+    let fmt_at = find(&plain, b"fmt ");
+    let mut f = b"RIFF\0\0\0\0WAVE".to_vec();
+    f.extend(&plain[fmt_at..fmt_at + 24]);
+    f.extend(b"junk\x03\0\0\0abc");
+    assert_eq!(f.len(), 47);
+    // Skipping the pad byte gives "ata\xA0", 15 bytes long, then lands 17
+    // bytes into this data chunk's body.
+    let mut body = vec![0u8; 4000];
+    body[17..21].copy_from_slice(b"data");
+    body[21..25].copy_from_slice(&2000u32.to_le_bytes());
+    body[25..2025].copy_from_slice(&pseudo_random_bytes(2000, 9));
+    f.extend(b"data");
+    f.extend(4000u32.to_le_bytes());
+    f.extend(&body);
+    let riff = (f.len() - 8) as u32;
+    f[4..8].copy_from_slice(&riff.to_le_bytes());
+    assert!(refused(&f, Mode::Stream));
+    assert!(refused(&f, Mode::Pcm));
+}
 
 #[test]
 fn wav_empty_data_chunk_with_more_after_it_is_refused() {

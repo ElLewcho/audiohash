@@ -327,6 +327,52 @@ fn a_gap_or_repeat_in_the_page_sequence_is_malformed() {
 }
 
 #[test]
+fn an_empty_packet_at_the_end_of_ogg_flac_is_nothing() {
+    // FFmpeg's FLAC encoder finishes with an empty packet (the final
+    // STREAMINFO rides along on the side), and its Ogg muxer writes it out.
+    let p = pcm(2, 44100, 16, 64 * 30, 8);
+    let packets = ogg_flac_packets(&p, "t");
+    let plain = ogg_bytes(&ogg_stream(5, &packets, 1, 4000));
+    let mut ended = packets.clone();
+    ended.push((Vec::new(), ended.last().unwrap().1));
+    let ffmpeg = ogg_bytes(&ogg_stream(5, &ended, 1, 4000));
+    assert_ne!(plain, ffmpeg);
+    assert_eq!(stream(&ffmpeg), stream(&plain));
+    assert_eq!(h(&ffmpeg, Mode::Pcm), h(&plain, Mode::Pcm));
+}
+
+#[test]
+fn an_empty_end_page_has_to_agree_with_the_last_audio() {
+    // symphonia trims the end against an empty end page's granule, and
+    // libvorbis and lewton don't, so one that says something new reads two
+    // ways when it ends the audio sooner. -1 or a repeat of the last granule
+    // is what muxers write.
+    let good = vorbis("T", 700);
+    let (at, len) = *page_offsets(&good).last().unwrap();
+    let last = u64::from_le_bytes(good[at + 6..at + 14].try_into().unwrap());
+    let serial = good[at + 14..at + 18].to_vec();
+    let sequence = u32::from_le_bytes(good[at + 18..at + 22].try_into().unwrap());
+    let with_end_page = |granule: u64| {
+        let mut f = good.clone();
+        f[at + 5] &= !4; // the old last page isn't the end any more
+        fix_crc(&mut f, (at, len));
+        let p = f.len();
+        f.extend(b"OggS\0\x04");
+        f.extend(granule.to_le_bytes());
+        f.extend(&serial);
+        f.extend((sequence + 1).to_le_bytes());
+        f.extend([0u8; 5]); // checksum, then no segments
+        fix_crc(&mut f, (p, 27));
+        f
+    };
+    assert_eq!(stream(&with_end_page(last)), stream(&good));
+    assert_eq!(stream(&with_end_page(u64::MAX)), stream(&good));
+    assert_eq!(stream(&with_end_page(last + 1000)), stream(&good));
+    assert_malformed(&with_end_page(last / 4));
+    assert_malformed(&with_end_page(last - 1));
+}
+
+#[test]
 fn a_last_page_cut_short_by_the_end_of_the_file_is_still_ignored() {
     let file = vorbis("T", 700);
     let (at, len) = *page_offsets(&file).last().unwrap();

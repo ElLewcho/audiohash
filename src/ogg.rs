@@ -541,6 +541,10 @@ enum Role {
     Audio,
     /// Comments, FLAC metadata and streams that aren't audio.
     Skip,
+    /// An empty packet where Ogg FLAC frames go. FFmpeg's FLAC encoder ends
+    /// with one (it carries the final STREAMINFO on the side), and decoders
+    /// get nothing out of it.
+    Nothing,
 }
 
 /// A header packet has to start with its signature, or the stream's broken.
@@ -620,6 +624,21 @@ impl Stream {
             // Players trim the end against the last page that finishes some
             // audio, so that's the one that counts, even if it says -1.
             self.granule = page.granule;
+        } else if page.flags & EOS != 0 && page.granule != NO_GRANULE && self.samples > 0 {
+            // An end page with no audio on it should say -1 or repeat the
+            // last granule. symphonia trims the end against it, and libvorbis
+            // and lewton ignore it, so one that ends the audio sooner gets
+            // played two ways. (Later is fine: nobody plays past the end.)
+            let end = if self.granule != NO_GRANULE {
+                self.granule as i64 as i128
+            } else {
+                self.start.unwrap_or(0) + self.samples as i128
+            };
+            if (page.granule as i64 as i128) < end {
+                return Err(malformed(
+                    "an Ogg stream's last page says it ends before its last audio does",
+                ));
+            }
         }
         Ok(())
     }
@@ -639,7 +658,7 @@ impl Stream {
             }
         };
         self.current_len += segment.len() as u64;
-        if role != Role::Skip {
+        if !matches!(role, Role::Skip | Role::Nothing) {
             if let Some(d) = &mut self.digest {
                 d.update(&[segment.len() as u8]);
                 d.update(segment);
@@ -689,6 +708,9 @@ impl Stream {
             // FLAC: a metadata block per packet (tags, pictures, padding…)
             // up to the one marked last, then a frame per packet.
             Kind::Flac(f) if f.frames => {
+                if first.is_empty() {
+                    return Ok(Role::Nothing);
+                }
                 self.current_samples = flac_duration(first)?;
                 Role::Audio
             }

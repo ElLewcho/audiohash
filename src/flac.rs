@@ -79,25 +79,86 @@ fn holds_frame<R: Read + Seek>(
     to: u64,
     streaminfo: &[u8],
 ) -> Result<bool> {
-    let found = src.find(from, to, 0xFF, 2, |src, pos, b| {
-        if b.len() < 2 || b[1] & 0xFE != 0xF8 {
+    // Junk passes the header checksum about once in eight million bytes, so
+    // honest tags never get near this many. Without a limit, a tag packed
+    // with headers would take minutes to check.
+    const MAX_HEADERS: usize = 64;
+    let mut headers = 0;
+    let found = src.find(from, to, 0xFF, MAX_HEADER_LEN, |src, pos, b| {
+        if !frame_header_ok(b) {
             return Ok(false);
+        }
+        headers += 1;
+        if headers > MAX_HEADERS {
+            return Err(Error::Malformed(
+                "the tags at the end of this FLAC file are full of frame headers".into(),
+            ));
         }
         let mut head = b"fLaC\x80\x00\x00\x22".to_vec();
         head.extend_from_slice(streaminfo);
-        let frame = src.reader_at(pos)?.take(to - pos);
+        let frame = src.reader_at(pos)?.take((to - pos).min(MAX_FRAME_LEN));
         let decoded = crate::guard("FLAC", || {
             let mut flac =
                 claxon::FlacReader::new(io::Cursor::new(head).chain(frame)).map_err(flac_err)?;
-            let block = flac
-                .blocks()
-                .read_next_or_eof(Vec::new())
-                .map_err(flac_err)?;
-            Ok(block.is_some())
+            match flac.blocks().read_next_or_eof(Vec::new()) {
+                Ok(block) => Ok(block.is_some()),
+                // claxon can't decode everything in the spec (escape-coded
+                // residuals, for one), but other players can.
+                Err(claxon::Error::Unsupported(_)) => Ok(true),
+                Err(e) => Err(flac_err(e)),
+            }
         });
         Ok(decoded.unwrap_or(false))
     })?;
     Ok(found.is_some())
+}
+
+/// The longest a FLAC frame header can be.
+const MAX_HEADER_LEN: usize = 16;
+/// The longest a FLAC frame can be: 65,536 samples of 8 channels, stored
+/// raw at 33 bits (a 32-bit side channel), plus headers.
+const MAX_FRAME_LEN: u64 = 65_536 * 8 * 33 / 8 + 64;
+
+/// Does `b` start with a FLAC frame header whose CRC-8 checks out? Players
+/// check that checksum before they decode anything, so it's a cheap way to
+/// rule out the sync codes that turn up by chance in cover art.
+fn frame_header_ok(b: &[u8]) -> bool {
+    if b.len() < 6 || b[0] != 0xFF || b[1] & 0xFE != 0xF8 {
+        return false;
+    }
+    let (block_code, rate_code) = (b[2] >> 4, b[2] & 0x0F);
+    if block_code == 0 || rate_code == 15 {
+        return false;
+    }
+    // The frame or sample number, coded like UTF-8 in one to seven bytes.
+    let number_len = match b[4].leading_ones() {
+        0 => 1,
+        n @ 2..=7 => n as usize,
+        _ => return false,
+    };
+    let mut len = 4 + number_len;
+    len += match block_code {
+        6 => 1,
+        7 => 2,
+        _ => 0,
+    };
+    len += match rate_code {
+        12 => 1,
+        13 | 14 => 2,
+        _ => 0,
+    };
+    b.len() > len && crc8(&b[..len]) == b[len]
+}
+
+/// CRC-8 with polynomial 0x07, as FLAC frame headers use.
+fn crc8(data: &[u8]) -> u8 {
+    data.iter().fold(0u8, |mut c, &x| {
+        c ^= x;
+        for _ in 0..8 {
+            c = if c & 0x80 != 0 { c << 1 ^ 0x07 } else { c << 1 };
+        }
+        c
+    })
 }
 
 /// Sample rate, channels and bit depth from a 34-byte STREAMINFO body, as

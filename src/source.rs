@@ -4,16 +4,30 @@ use crate::digest::Digest;
 
 const BUF: usize = 64 * 1024;
 
+/// Reads up to this size go through the cache.
+const SMALL: usize = 4 * 1024;
+const CACHE: usize = 32 * 1024;
+
 /// A seekable input with a known length and bounds-checked reads.
+///
+/// Small reads come out of a cache, so walking thousands of chunk headers
+/// through a `File` doesn't cost a seek and a system call each.
 pub(crate) struct Source<R> {
     inner: R,
     len: u64,
+    cache: Vec<u8>,
+    cache_pos: u64,
 }
 
 impl<R: Read + Seek> Source<R> {
     pub fn new(mut inner: R) -> io::Result<Self> {
         let len = inner.seek(SeekFrom::End(0))?;
-        Ok(Self { inner, len })
+        Ok(Self {
+            inner,
+            len,
+            cache: Vec::new(),
+            cache_pos: 0,
+        })
     }
 
     pub fn len(&self) -> u64 {
@@ -26,6 +40,23 @@ impl<R: Read + Seek> Source<R> {
             return Ok(0);
         }
         let n = (self.len - pos).min(buf.len() as u64) as usize;
+        if n <= SMALL {
+            let cached =
+                pos >= self.cache_pos && pos + n as u64 <= self.cache_pos + self.cache.len() as u64;
+            if !cached {
+                let fill = (self.len - pos).min(CACHE as u64) as usize;
+                self.cache.resize(fill, 0);
+                self.inner.seek(SeekFrom::Start(pos))?;
+                if let Err(e) = self.inner.read_exact(&mut self.cache) {
+                    self.cache.clear();
+                    return Err(e);
+                }
+                self.cache_pos = pos;
+            }
+            let off = (pos - self.cache_pos) as usize;
+            buf[..n].copy_from_slice(&self.cache[off..off + n]);
+            return Ok(n);
+        }
         self.inner.seek(SeekFrom::Start(pos))?;
         self.inner.read_exact(&mut buf[..n])?;
         Ok(n)
