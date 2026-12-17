@@ -327,6 +327,26 @@ fn a_gap_or_repeat_in_the_page_sequence_is_malformed() {
 }
 
 #[test]
+fn zero_padding_after_the_last_page_is_skipped() {
+    // Some sample packs pad files out to a fixed size with zeros.
+    let plain = vorbis("T", 4000);
+    for zeros in [1, 3, 6, 254, 100_000] {
+        let mut padded = plain.clone();
+        padded.extend(vec![0u8; zeros]);
+        assert_eq!(stream(&padded), stream(&plain), "{zeros} zeros");
+    }
+    let mut x = ogg_bytes(&ogg_flac(&pcm(2, 44100, 16, 64 * 10, 3), 4000));
+    let plain = x.clone();
+    x.extend([0u8; 500]);
+    assert_eq!(h(&x, Mode::Pcm), h(&plain, Mode::Pcm));
+    // Anything else there still counts.
+    let mut junk = plain.clone();
+    junk.extend([0u8; 499]);
+    junk.push(1);
+    assert_malformed(&junk);
+}
+
+#[test]
 fn an_empty_packet_at_the_end_of_ogg_flac_is_nothing() {
     // FFmpeg's FLAC encoder finishes with an empty packet (the final
     // STREAMINFO rides along on the side), and its Ogg muxer writes it out.
@@ -339,6 +359,37 @@ fn an_empty_packet_at_the_end_of_ogg_flac_is_nothing() {
     assert_ne!(plain, ffmpeg);
     assert_eq!(stream(&ffmpeg), stream(&plain));
     assert_eq!(h(&ffmpeg, Mode::Pcm), h(&plain, Mode::Pcm));
+}
+
+#[test]
+fn a_page_that_finishes_nothing_has_to_agree_with_the_audio_before_it() {
+    // symphonia works out how much the last page trims from the granule on
+    // the page before it, even when no packet finishes there.
+    let p = pcm(2, 44100, 16, 64 * 30, 8);
+    // One packet a page, and frames over 255 bytes split in two.
+    let pages = ogg_flac(&p, 1);
+    let n = pages.len();
+    let at = n - 2;
+    assert!(
+        pages[at].lacing.iter().all(|&l| l == 255),
+        "the page before the last finishes nothing"
+    );
+    let before = pages[..at]
+        .iter()
+        .rev()
+        .find(|p| p.granule != u64::MAX)
+        .unwrap()
+        .granule;
+    let good = stream(&ogg_bytes(&pages));
+    let with = |granule: u64| {
+        let mut x = pages.clone();
+        x[at].granule = granule;
+        ogg_bytes(&x)
+    };
+    assert_eq!(stream(&with(before)), good);
+    for bad in [before + 1, before + 100_000, before - 64, 0] {
+        assert_malformed(&with(bad));
+    }
 }
 
 #[test]
@@ -500,7 +551,7 @@ fn a_page_inside_a_leading_id3v2_tag_is_malformed() {
 #[test]
 fn something_between_the_pages_and_the_tags_is_malformed() {
     let file = vorbis("T", 4000);
-    for junk in [&[0x55u8; 5][..], &[0; 26], &[0xAA; 300]] {
+    for junk in [&[0x55u8; 5][..], &[1; 26], &[0xAA; 300]] {
         let mut x = file.clone();
         x.extend(junk);
         x.extend(id3v1("T"));

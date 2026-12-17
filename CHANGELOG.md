@@ -16,6 +16,7 @@ Library:
 - Hashes print as `ah1:<mode>:<algorithm>:<hex>` and parse back. With the `serde` feature they serialise as that string.
 - MP3 info frames only count through LAME's encoder delay and padding, read whenever the encoder name is LAME, Lavf or Lavc, on Layer III, and through a Xing or VBRI frame count that doesn't match the frames in the file. The first frame isn't trusted until four whole frames line up behind each other, or the chain ends exactly at the end of the file, but bytes before it count if a frame header turns up in them.
 - Files built to fool the hash, found by a security audit before release, hash differently or are refused: fake tag footers hiding audio, audio hidden inside tags, AIFF audio past the frame count, MP4 audio tracks with the wrong handler, overlapping MP4 chunks, Ogg pages with bad checksums or out of sequence, Ogg streams that used to be skipped, moved Ogg start and end trims, wrong MP3 frame counts, and chunks, boxes or pages that players would read two ways. Stream mode counts the speaker layout (WAV channel mask, AIFF `CHAN`, MP4 `chan`).
+- Ogg files padded out with zeros after the last page hash the same as without them, and so does an Ogg FLAC stream ending with the empty packet FFmpeg writes.
 - A panic anywhere while hashing, in a decoder or in audiohash, comes back as `Error::Malformed`.
 
 Command line:

@@ -140,6 +140,16 @@ enum Parsed {
     Bad(String),
 }
 
+/// Whether `[from, to)` is all zero bytes.
+fn all_zeros<R: Read + Seek>(src: &mut Source<R>, from: u64, to: u64) -> Result<bool> {
+    let mut zeros = true;
+    src.visit(from, to - from, 1, |chunk| {
+        zeros &= chunk.iter().all(|&b| b == 0);
+        Ok(())
+    })?;
+    Ok(zeros)
+}
+
 /// Read the page at `pos`, which has to finish by `end`.
 fn parse_page<R: Read + Seek>(src: &mut Source<R>, pos: u64, end: u64) -> Result<Parsed> {
     let left = end.saturating_sub(pos);
@@ -624,19 +634,28 @@ impl Stream {
             // Players trim the end against the last page that finishes some
             // audio, so that's the one that counts, even if it says -1.
             self.granule = page.granule;
-        } else if page.flags & EOS != 0 && page.granule != NO_GRANULE && self.samples > 0 {
-            // An end page with no audio on it should say -1 or repeat the
-            // last granule. symphonia trims the end against it, and libvorbis
-            // and lewton ignore it, so one that ends the audio sooner gets
-            // played two ways. (Later is fine: nobody plays past the end.)
+        } else if page.granule != NO_GRANULE && self.samples > 0 {
+            // A page that finishes no audio should say -1 or repeat the last
+            // granule. libvorbis and lewton ignore it, but symphonia trims
+            // the end against it: against an empty end page, and against the
+            // page before the last one to work out how much the last one
+            // trims. So anything else gets played two ways.
             let end = if self.granule != NO_GRANULE {
                 self.granule as i64 as i128
             } else {
                 self.start.unwrap_or(0) + self.samples as i128
             };
-            if (page.granule as i64 as i128) < end {
+            let granule = page.granule as i64 as i128;
+            if page.flags & EOS != 0 {
+                // Later is fine on the last page: nobody plays past the end.
+                if granule < end {
+                    return Err(malformed(
+                        "an Ogg stream's last page says it ends before its last audio does",
+                    ));
+                }
+            } else if granule != end {
                 return Err(malformed(
-                    "an Ogg stream's last page says it ends before its last audio does",
+                    "an Ogg page that finishes no audio has a granule that doesn't match the audio before it",
                 ));
             }
         }
@@ -866,6 +885,9 @@ fn walk<R: Read + Seek>(
     loop {
         let (page, next) = match parse_page(src, pos, tags_at)? {
             Parsed::Page(page, next) => (page, next),
+            // Some tools pad files out to a size with zeros. Players stop at
+            // the last page, and zeros can't hide one.
+            Parsed::Bad(_) if pos > start && all_zeros(src, pos, tags_at)? => break,
             Parsed::Bad(why) => return Err(Error::Malformed(why)),
             // The end of the pages, or a last page cut short by the end of
             // the file, which can't be decoded anyway.

@@ -676,6 +676,7 @@ fn ogg_crc(data: &[u8]) -> u32 {
     crc
 }
 
+#[derive(Clone)]
 pub struct OggPage {
     pub flags: u8,
     pub granule: u64,
