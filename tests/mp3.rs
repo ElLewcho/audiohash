@@ -188,9 +188,10 @@ fn apply_mp3gain_directly_different() {
 // ---------- the review's other points ----------
 
 #[test]
-fn old_lame_versions_have_no_gapless_values() {
-    // LAME before 3.90 wrote a version string with no tag after it, so the
-    // bytes where delay and padding would be are meaningless.
+fn old_lame_versions_gapless_values_still_count() {
+    // LAME before 3.90 didn't write gapless values, but FFmpeg and symphonia
+    // read the same bytes as if it had and trim the audio by them, so they
+    // change what comes out.
     let old = |delay| LameOpts {
         encoder: *b"LAME3.88b",
         delay,
@@ -198,7 +199,7 @@ fn old_lame_versions_have_no_gapless_values() {
     };
     let a = track(&base_tags(), &old(100), &audio(), &[]);
     let b = track(&base_tags(), &old(900), &audio(), &[]);
-    assert_eq!(stream(&a), stream(&b));
+    assert_ne!(stream(&a), stream(&b));
 }
 
 #[test]

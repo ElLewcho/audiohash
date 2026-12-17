@@ -4,6 +4,12 @@
 //! skipping ID3v2 at the front and ID3v1/APE/Lyrics3 at the back. The
 //! Xing/Info/VBRI header frame gets special treatment: see `info_frame_bytes`.
 //!
+//! MP3 has no container, so players find frames by looking for sync words,
+//! and they'll play any frame they find. So nothing gets skipped that could
+//! hold a frame: bytes between the ID3v2 tags and the first frame are hashed
+//! if a frame header turns up anywhere in them, and frames hiding inside the
+//! tags at the end are an error.
+//!
 //! Free-format streams (bitrate index 0) aren't supported: their frame length
 //! isn't in the header, so frames can't be found the same way.
 
@@ -222,33 +228,17 @@ pub(crate) struct LameTag {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InfoFrame {
     pub lame: Option<LameTag>,
+    /// The frame count from a Xing/Info header, if it has one.
+    pub frames: Option<u32>,
 }
 
-/// LAME only started writing its tag in 3.90. Older versions put a bare
-/// version string in the same place, and the bytes after it aren't gapless
-/// values.
-fn lame_version_has_tag(v: &[u8]) -> bool {
-    let s = String::from_utf8_lossy(v);
-    let Some((major, rest)) = s.split_once('.') else {
-        return false;
-    };
-    let minor: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    match (major.parse::<u32>(), minor.parse::<u32>()) {
-        (Ok(3), Ok(minor)) => minor >= 90,
-        (Ok(major), Ok(_)) => major > 3,
-        _ => false,
-    }
-}
-
-/// Read the 36-byte LAME tag. Only encoders known to write the real format
-/// count, the same ones FFmpeg trusts: LAME 3.90 and later, and FFmpeg's own
-/// libavformat/libavcodec, which write `Lavf`/`Lavc` in the same layout.
+/// Read the 36-byte LAME tag. The delay and padding count whenever the
+/// encoder name is `LAME`, `Lavf` or `Lavc`, whatever the version, because
+/// that's when FFmpeg and symphonia apply them. (LAME before 3.90 didn't
+/// write gapless values, but players read the same bytes as if it had, so
+/// they change what comes out.)
 fn lame_tag(t: &[u8]) -> Option<LameTag> {
-    let known = match &t[..4] {
-        b"LAME" => lame_version_has_tag(&t[4..9]),
-        b"Lavf" | b"Lavc" => true,
-        _ => false,
-    };
+    let known = matches!(&t[..4], b"LAME" | b"Lavf" | b"Lavc");
     known.then(|| LameTag {
         delay: (t[21] as u16) << 4 | (t[22] as u16) >> 4,
         padding: ((t[22] & 0x0F) as u16) << 8 | t[23] as u16,
@@ -265,11 +255,15 @@ fn parse_info_frame(frame: &[u8], h: &FrameHeader) -> Option<InfoFrame> {
     let at = 4 + if h.protected { 2 } else { 0 } + h.side_info_len();
     if matches!(frame.get(at..at + 4), Some(b"Xing" | b"Info")) {
         let flags = u32::from_be_bytes(frame.get(at + 4..at + 8)?.try_into().ok()?);
-        // Only the low four bits mean anything. With anything else set, the
-        // fields after them can't be found, so there's no LAME tag to read.
-        if flags & !0xF != 0 {
-            return Some(InfoFrame { lame: None });
-        }
+        // Only the low four bits mean anything, and players ignore the rest,
+        // so I do too.
+        let frames = if flags & 1 != 0 {
+            frame
+                .get(at + 8..at + 12)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+        } else {
+            None
+        };
         let mut p = at + 8;
         for (bit, len) in [(1, 4), (2, 4), (4, 100), (8, 4)] {
             if flags & bit != 0 {
@@ -277,13 +271,16 @@ fn parse_info_frame(frame: &[u8], h: &FrameHeader) -> Option<InfoFrame> {
             }
         }
         let lame = frame.get(p..p + 36).and_then(lame_tag);
-        return Some(InfoFrame { lame });
+        return Some(InfoFrame { lame, frames });
     }
 
     // Fraunhofer's VBRI header always sits 32 bytes after the frame header,
     // followed by a version number that's always 1.
     if frame.get(36..40) == Some(&b"VBRI"[..]) && frame.get(40..42) == Some(&[0, 1][..]) {
-        return Some(InfoFrame { lame: None });
+        return Some(InfoFrame {
+            lame: None,
+            frames: None,
+        });
     }
     None
 }
@@ -295,14 +292,51 @@ fn parse_info_frame(frame: &[u8], h: &FrameHeader) -> Option<InfoFrame> {
 /// The frame decodes to silence, so it's mostly bookkeeping: frame counts,
 /// a seek table, and ReplayGain fields that tools like mp3gain rewrite in
 /// place. Only LAME's encoder delay and padding change what a gapless player
-/// outputs, so they're the only part that counts. Frames without a LAME tag
-/// contribute nothing, which also makes a file hash the same whether or not
-/// the header frame was stripped.
+/// outputs, so they count, and so does the frame count when they're there:
+/// FFmpeg uses it to work out where the end padding starts. Frames without a
+/// LAME tag contribute nothing, which also makes a file hash the same whether
+/// or not the header frame was stripped.
 fn info_frame_bytes(info: &InfoFrame) -> Vec<u8> {
-    match &info.lame {
-        Some(lame) => [lame.delay.to_le_bytes(), lame.padding.to_le_bytes()].concat(),
-        None => Vec::new(),
+    let Some(lame) = &info.lame else {
+        return Vec::new();
+    };
+    let mut v = [lame.delay.to_le_bytes(), lame.padding.to_le_bytes()].concat();
+    if let Some(frames) = info.frames {
+        v.extend(frames.to_le_bytes());
     }
+    v
+}
+
+/// Could a player find a frame anywhere in `[from, to)`? Any MPEG audio header
+/// counts, free-format included, because some players sync on a single one.
+fn could_hold_frames<R: Read + Seek>(src: &mut Source<R>, from: u64, to: u64) -> Result<bool> {
+    let found = src.find(from, to, 0xFF, 4, |_, _, b| {
+        Ok(b.len() == 4 && parse_fixed(b).is_some() && b[2] >> 4 != 15)
+    })?;
+    Ok(found.is_some())
+}
+
+/// Is there a run of two frames from the same stream as `h` in `[from, to)`?
+/// Cover art and other binary tag data turns up single sync words often
+/// enough, but two that chain is next to impossible by chance.
+fn holds_frames<R: Read + Seek>(
+    src: &mut Source<R>,
+    from: u64,
+    to: u64,
+    h: &FrameHeader,
+) -> Result<bool> {
+    let found = src.find(from, to, 0xFF, 4, |src, pos, b| {
+        let Some(first) = FrameHeader::parse(b).filter(|f| f.same_stream(h)) else {
+            return Ok(false);
+        };
+        let mut nb = [0u8; 4];
+        let next = pos + first.frame_len();
+        if next + 4 > to || src.read_upto(next, &mut nb)? < 4 {
+            return Ok(false);
+        }
+        Ok(FrameHeader::parse(&nb).is_some_and(|n| n.same_stream(h)))
+    })?;
+    Ok(found.is_some())
 }
 
 pub(crate) fn stream<R: Read + Seek>(
@@ -313,6 +347,11 @@ pub(crate) fn stream<R: Read + Seek>(
     let end = tags::trailing_tags_start(src, start, src.len())?;
     let (first, h) = find_first_frame(src, start, end)?
         .ok_or_else(|| Error::Malformed("no MPEG audio frames found".into()))?;
+    if holds_frames(src, end, src.len(), &h)? {
+        return Err(Error::Malformed(
+            "there's MPEG audio hidden in the tags at the end of the file".into(),
+        ));
+    }
     let len = h.frame_len().min(end - first);
     let frame = src.read_vec(first, len)?;
 
@@ -320,6 +359,13 @@ pub(crate) fn stream<R: Read + Seek>(
         Some(info) => (info_frame_bytes(&info), first + len),
         None => (Vec::new(), first),
     };
+    // Usually nothing, or zero padding a tagger left behind. If a player
+    // could find a frame in it, though, it's part of what gets played.
+    if could_hold_frames(src, start, first)? {
+        src.section(start, first - start, d)?;
+    } else {
+        d.section(&[]);
+    }
     d.section(&info);
     src.section(audio_start, end - audio_start, d)
 }
@@ -329,12 +375,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lame_versions() {
-        assert!(lame_version_has_tag(b"3.100"));
-        assert!(lame_version_has_tag(b"3.99r"));
-        assert!(lame_version_has_tag(b"3.90."));
-        assert!(!lame_version_has_tag(b"3.89 "));
-        assert!(!lame_version_has_tag(b"3.88b"));
-        assert!(!lame_version_has_tag(b"junk!"));
+    fn lame_tag_needs_a_known_encoder() {
+        let mut t = [0u8; 36];
+        t[..9].copy_from_slice(b"LAME3.88b");
+        assert!(lame_tag(&t).is_some());
+        t[..9].copy_from_slice(b"Junk1.234");
+        assert!(lame_tag(&t).is_none());
     }
 }

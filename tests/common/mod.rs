@@ -68,6 +68,8 @@ pub struct WavOpts<'a> {
     /// Bytes per sample in the file (may be more than `bits` needs); 0 = smallest that fits.
     pub container: u16,
     pub extensible: bool,
+    /// The extensible header's channel mask (0 = none given).
+    pub mask: u32,
     pub before: &'a [(&'a [u8; 4], &'a [u8])],
     pub after: &'a [(&'a [u8; 4], &'a [u8])],
 }
@@ -89,7 +91,7 @@ pub fn wav(p: &Pcm, o: WavOpts) -> Vec<u8> {
         fmt.extend((container * 8).to_le_bytes());
         fmt.extend(22u16.to_le_bytes());
         fmt.extend(p.bits.to_le_bytes());
-        fmt.extend(0u32.to_le_bytes());
+        fmt.extend(o.mask.to_le_bytes());
         fmt.extend([
             0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
             0x9B, 0x71,
@@ -390,11 +392,17 @@ pub fn id3v1(title: &str) -> Vec<u8> {
 }
 
 pub fn apev2(key: &str, value: &str) -> Vec<u8> {
+    apev2_bytes(key, value.as_bytes())
+}
+
+/// An APEv2 tag (footer only) with one item. Values can be binary, like
+/// cover art.
+pub fn apev2_bytes(key: &str, value: &[u8]) -> Vec<u8> {
     let mut item = (value.len() as u32).to_le_bytes().to_vec();
     item.extend(0u32.to_le_bytes());
     item.extend(key.as_bytes());
     item.push(0);
-    item.extend(value.as_bytes());
+    item.extend(value);
     let mut v = item.clone();
     v.extend(b"APETAGEX");
     v.extend(2000u32.to_le_bytes());
@@ -432,6 +440,8 @@ pub struct LameOpts {
     pub encoder: [u8; 9],
     /// A seek table, which makes the Xing header 100 bytes longer.
     pub toc: Option<[u8; 100]>,
+    /// Xing flag bits above the four that mean anything.
+    pub extra_flags: u32,
 }
 
 impl Default for LameOpts {
@@ -443,6 +453,7 @@ impl Default for LameOpts {
             replaygain: 0,
             encoder: *b"LAME3.100",
             toc: None,
+            extra_flags: 0,
         }
     }
 }
@@ -468,7 +479,7 @@ pub fn lame_frame(o: &LameOpts) -> Vec<u8> {
     let mut f = MP3_HEADER.to_vec();
     f.extend([0u8; 32]); // side info
     f.extend(b"Info");
-    let flags: u32 = if o.toc.is_some() { 7 } else { 3 };
+    let flags: u32 = if o.toc.is_some() { 7 } else { 3 } | o.extra_flags;
     f.extend(flags.to_be_bytes()); // frame count, byte count, maybe TOC
     f.extend(o.frames.to_be_bytes());
     f.extend(((o.frames as usize * MP3_FRAME) as u32).to_be_bytes());

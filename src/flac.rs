@@ -53,11 +53,51 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
         }
     }
 
+    let streaminfo = streaminfo.ok_or_else(|| Error::Malformed("FLAC has no STREAMINFO".into()))?;
     let end = tags::trailing_tags_start(src, pos, src.len())?;
+    if end < src.len() && streaminfo.1 >= 34 {
+        let si = src.read_vec(streaminfo.0, 34)?;
+        if holds_frame(src, end, src.len(), &si)? {
+            return Err(Error::Malformed(
+                "there's FLAC audio hidden in the tags at the end of the file".into(),
+            ));
+        }
+    }
     Ok(Layout {
-        streaminfo: streaminfo.ok_or_else(|| Error::Malformed("FLAC has no STREAMINFO".into()))?,
+        streaminfo,
         audio: (pos, end - pos),
     })
+}
+
+/// Is there a whole FLAC frame anywhere in `[from, to)`? Decoders skip junk
+/// until they find a sync code, so they'd play one hidden in a tag. A frame
+/// only counts if claxon decodes it with both its CRCs right, so cover art
+/// can't set this off by chance.
+fn holds_frame<R: Read + Seek>(
+    src: &mut Source<R>,
+    from: u64,
+    to: u64,
+    streaminfo: &[u8],
+) -> Result<bool> {
+    let found = src.find(from, to, 0xFF, 2, |src, pos, b| {
+        if b.len() < 2 || b[1] & 0xFE != 0xF8 {
+            return Ok(false);
+        }
+        let mut head = b"fLaC\x80\x00\x00\x22".to_vec();
+        head.extend_from_slice(streaminfo);
+        let frame = src.reader_at(pos)?.take(to - pos);
+        let decoded = crate::guard("FLAC", || {
+            let mut flac =
+                claxon::FlacReader::new(io::Cursor::new(head).chain(frame)).map_err(flac_err)?;
+            let block = flac
+                .blocks()
+                .read_next_or_eof(Vec::new())
+                .map_err(flac_err)?;
+            Ok(block.is_some())
+        });
+        Ok(decoded.unwrap_or(false))
+    })?;
+    Ok(found.is_some())
 }
 
 /// Sample rate, channels and bit depth from a 34-byte STREAMINFO body, as

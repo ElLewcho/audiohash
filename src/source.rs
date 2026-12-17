@@ -96,9 +96,53 @@ impl<R: Read + Seek> Source<R> {
         self.copy_to(pos, n, digest)
     }
 
+    /// Look through `[from, to)` for a position where `f` says yes. `f` gets
+    /// called at every position holding the byte `first`, with up to `ahead`
+    /// bytes from there (fewer at the end of the file), and can read more
+    /// itself. Returns the first position it said yes to.
+    pub fn find(
+        &mut self,
+        from: u64,
+        to: u64,
+        first: u8,
+        ahead: usize,
+        mut f: impl FnMut(&mut Self, u64, &[u8]) -> crate::Result<bool>,
+    ) -> crate::Result<Option<u64>> {
+        let to = to.min(self.len);
+        let mut buf = vec![0u8; BUF + ahead];
+        let mut pos = from;
+        while pos < to {
+            let want = (to - pos).min(buf.len() as u64) as usize;
+            let n = self.read_upto(pos, &mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            // Keep `ahead` bytes back for the next round, unless this round
+            // reached the end.
+            let last = n < want || pos + n as u64 >= to;
+            let step = if last { n } else { n.min(BUF) };
+            for i in memchr_all(&buf[..step], first) {
+                let end = (i + ahead).min(n);
+                if f(self, pos + i as u64, &buf[i..end])? {
+                    return Ok(Some(pos + i as u64));
+                }
+            }
+            pos += step as u64;
+        }
+        Ok(None)
+    }
+
     /// The underlying reader, positioned at `pos`.
     pub fn reader_at(&mut self, pos: u64) -> io::Result<&mut R> {
         self.inner.seek(SeekFrom::Start(pos))?;
         Ok(&mut self.inner)
     }
+}
+
+/// Every index in `b` holding `x`.
+fn memchr_all(b: &[u8], x: u8) -> impl Iterator<Item = usize> + '_ {
+    b.iter()
+        .enumerate()
+        .filter(move |&(_, &c)| c == x)
+        .map(|(i, _)| i)
 }

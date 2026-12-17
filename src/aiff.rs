@@ -1,8 +1,13 @@
 //! AIFF and AIFF-C.
 //!
 //! Stream mode hashes a canonical form of the `COMM` chunk and the sound data
-//! inside `SSND`. `NAME`, `AUTH`, `ANNO`, `(c) `, `ID3 ` and friends are
-//! skipped, and so is the human-readable compression name in AIFF-C.
+//! inside `SSND`, plus the `CHAN` speaker layout if there is one. `NAME`,
+//! `AUTH`, `ANNO`, `(c) `, `ID3 ` and friends are skipped, and so is the
+//! human-readable compression name in AIFF-C.
+//!
+//! All of `SSND` counts as audio, whatever the frame count in `COMM` says,
+//! because that's what players play. A second `COMM` or `SSND` is an error:
+//! FFmpeg takes the last one and other players the first.
 
 use std::io::{Read, Seek};
 
@@ -15,6 +20,7 @@ struct Layout {
     aifc: bool,
     comm: (u64, u64),
     ssnd: (u64, u64),
+    chan: Option<(u64, u64)>,
 }
 
 fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
@@ -23,15 +29,21 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
     let aifc = &head[8..12] == b"AIFC";
     let end = src.len();
 
-    let (mut comm, mut ssnd) = (None, None);
+    let (mut comm, mut ssnd, mut chan) = (None, None, None);
     let mut pos = start + 12;
-    while pos.saturating_add(8) <= end && (comm.is_none() || ssnd.is_none()) {
+    // Walk every chunk, so a second COMM or SSND further on gets noticed.
+    while pos.saturating_add(8) <= end {
         let mut h = [0u8; 8];
         src.read_exact_at(pos, &mut h)?;
         let size = u32::from_be_bytes(h[4..8].try_into().unwrap()) as u64;
         let body = pos + 8;
+        let twice = |what: &str| Error::Malformed(format!("AIFF has more than one {what} chunk"));
         match &h[0..4] {
+            b"COMM" if comm.is_some() => return Err(twice("COMM")),
+            b"SSND" if ssnd.is_some() => return Err(twice("SSND")),
+            b"CHAN" if chan.is_some() => return Err(twice("CHAN")),
             b"COMM" => comm = Some((body, size.min(end - body))),
+            b"CHAN" => chan = Some((body, size.min(end - body))),
             b"SSND" if size >= 8 => {
                 let mut o = [0u8; 4];
                 src.read_exact_at(body, &mut o)?;
@@ -51,6 +63,7 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
         aifc,
         comm: comm.ok_or_else(|| Error::Malformed("AIFF has no COMM chunk".into()))?,
         ssnd: ssnd.ok_or_else(|| Error::Malformed("AIFF has no SSND chunk".into()))?,
+        chan,
     })
 }
 
@@ -144,22 +157,17 @@ pub(crate) fn stream<R: Read + Seek>(
     canon.extend(c.channels.to_be_bytes());
     canon.extend(c.bits.to_be_bytes());
     canon.extend(c.sample_rate.to_be_bytes());
-
-    // For plain samples the frame count just says how much of SSND is audio,
-    // so trim to it. Compressed data can't be measured that way, so the count
-    // goes into the hash instead.
-    let len = match c.width() {
-        Some(w) => l
-            .ssnd
-            .1
-            .min(c.frames.saturating_mul(w as u64 * c.channels as u64)),
-        None => {
-            canon.extend(c.frames.to_be_bytes());
-            l.ssnd.1
-        }
-    };
+    // Players don't need the frame count for plain samples, so it doesn't
+    // count there. Compressed data can't be measured without it, so then it
+    // does.
+    if c.width().is_none() {
+        canon.extend(c.frames.to_be_bytes());
+    }
+    if let Some((pos, len)) = l.chan {
+        canon.extend(src.read_vec(pos, len.min(4096))?);
+    }
     d.section(&canon);
-    src.section(l.ssnd.0, len, d)
+    src.section(l.ssnd.0, l.ssnd.1, d)
 }
 
 pub(crate) fn pcm<R: Read + Seek>(
@@ -187,7 +195,7 @@ pub(crate) fn pcm<R: Read + Seek>(
         )));
     }
     let block = width as usize * c.channels as usize;
-    let len = l.ssnd.1.min(c.frames.saturating_mul(block as u64));
+    let len = l.ssnd.1;
 
     match c.encoding {
         Encoding::IntBig | Encoding::IntLittle => {
@@ -203,10 +211,11 @@ pub(crate) fn pcm<R: Read + Seek>(
                 unsigned: false,
                 shift: width * 8 - c.bits as u32,
             };
+            let packed = packed.checked(src, (l.ssnd.0, len), block)?;
             out.begin(Spec {
                 sample_rate: c.sample_rate,
                 channels: c.channels,
-                bits: c.bits,
+                bits: (width * 8 - packed.shift) as u16,
                 kind: Kind::Int,
             });
             src.visit(l.ssnd.0, len, block, |bytes| {

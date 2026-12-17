@@ -5,7 +5,12 @@
 //! `iXML` and friends are skipped. For PCM and float audio the `fmt ` chunk is
 //! boiled down to the fields that change playback, so a plain header and an
 //! extensible one describing the same samples hash the same, and a wrong
-//! byte-rate field doesn't count.
+//! byte-rate field doesn't count. A channel mask that moves the channels to
+//! other speakers does count.
+//!
+//! Where players read a file differently from each other (a second `fmt `
+//! or `data` chunk, an empty `data` chunk with more file after it) there's no
+//! one right answer to hash, so those files are errors.
 
 use std::io::{Read, Seek};
 
@@ -27,38 +32,84 @@ fn layout<R: Read + Seek>(src: &mut Source<R>, start: u64) -> Result<Layout> {
 
     let (mut fmt, mut data, mut ds64_data) = (None, None, None);
     let mut pos = start + 12;
-    while pos.saturating_add(8) <= end && (fmt.is_none() || data.is_none()) {
+    while pos.saturating_add(8) <= end && data.is_none() {
         let mut h = [0u8; 8];
         src.read_exact_at(pos, &mut h)?;
         let id = &h[0..4];
         let mut size = u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64;
         let body = pos + 8;
 
-        if rf64 && id == b"ds64" && size >= 16 {
+        if rf64 && pos == start + 12 {
+            // RF64 keeps the real data size in a ds64 chunk that has to come
+            // first, and players take it from there whatever the data
+            // chunk's own size field says.
+            if id != b"ds64" || size < 16 {
+                return Err(Error::Malformed("RF64 file doesn't start with ds64".into()));
+            }
             let mut d = [0u8; 16];
             src.read_exact_at(body, &mut d)?;
             ds64_data = Some(u64::from_le_bytes(d[8..16].try_into().unwrap()));
         }
-        if id == b"data" && size == 0xFFFF_FFFF {
-            // RF64 keeps the real size in ds64. Plain WAVs written to a pipe
-            // use the same marker for "until the end of the file".
-            size = ds64_data.unwrap_or(end - body);
+        if id == b"data" {
+            if let Some(real) = ds64_data {
+                size = real;
+            } else if size == 0xFFFF_FFFF {
+                // WAVs written to a pipe use this for "until the end".
+                size = end - body;
+            } else if size == 0 && body < end {
+                // FFmpeg reads an empty data chunk as "until the end", other
+                // players as empty.
+                return Err(Error::Malformed(
+                    "WAV data chunk says it's empty but the file carries on after it".into(),
+                ));
+            }
         }
 
         // Recorders that crashed mid-write leave sizes that run past the end.
         let clamped = size.min(end - body);
         match id {
+            b"fmt " if fmt.is_some() => {
+                return Err(Error::Malformed("WAV has more than one fmt chunk".into()));
+            }
             b"fmt " => fmt = Some((body, clamped)),
             b"data" => data = Some((body, clamped)),
             _ => {}
         }
-        pos = body.saturating_add(size).saturating_add(size & 1);
+        pos = body.saturating_add(size);
+    }
+
+    // FFmpeg plays every data chunk in the file, one after another, and
+    // other players only the first. It looks for the next one straight
+    // after the end of the data, without the pad byte that follows an odd
+    // size, so check from both places.
+    if let Some((body, size)) = data {
+        let after = body + size;
+        for from in [after, after + (size & 1)] {
+            if another_data_chunk(src, from)? {
+                return Err(Error::Malformed("WAV has more than one data chunk".into()));
+            }
+        }
     }
 
     Ok(Layout {
         fmt: fmt.ok_or_else(|| Error::Malformed("WAV has no fmt chunk".into()))?,
         data: data.ok_or_else(|| Error::Malformed("WAV has no data chunk".into()))?,
     })
+}
+
+/// Walk the chunks from `pos` to the end of the file. Is one of them `data`?
+fn another_data_chunk<R: Read + Seek>(src: &mut Source<R>, mut pos: u64) -> Result<bool> {
+    let end = src.len();
+    while pos.saturating_add(8) <= end {
+        let mut h = [0u8; 8];
+        src.read_exact_at(pos, &mut h)?;
+        if &h[0..4] == b"data" {
+            return Ok(true);
+        }
+        let size = u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64;
+        pos = (pos + 8).saturating_add(size).saturating_add(size & 1);
+    }
+    Ok(false)
 }
 
 /// The playback-relevant fields of a `fmt ` chunk.
@@ -72,6 +123,8 @@ struct Fmt {
     width: u16,
     /// Significant bits per sample.
     bits: u16,
+    /// Which speakers the channels go to, when it isn't the usual layout.
+    mask: Option<u32>,
 }
 
 const PCM: u16 = 1;
@@ -89,6 +142,7 @@ fn parse_fmt(f: &[u8]) -> Result<Fmt> {
     let sample_rate = u32_at(4);
     let block_align = u16_at(12);
     let mut bits = u16_at(14);
+    let mut mask = None;
     if tag == 0xFFFE && f.len() >= 26 {
         // WAVE_FORMAT_EXTENSIBLE: the real format is the first two bytes of
         // the sub-format GUID, and the significant bits may be fewer than the
@@ -97,6 +151,12 @@ fn parse_fmt(f: &[u8]) -> Result<Fmt> {
         if valid != 0 {
             bits = valid;
         }
+        // No mask, front centre for mono and front left and right for
+        // stereo all play the same as a plain header does.
+        mask = match (channels, u32_at(20)) {
+            (_, 0) | (1, 0x4) | (2, 0x3) => None,
+            (_, m) => Some(m),
+        };
         tag = u16_at(24);
     }
     let width = block_align.checked_div(channels).unwrap_or(0);
@@ -107,6 +167,7 @@ fn parse_fmt(f: &[u8]) -> Result<Fmt> {
         block_align,
         width,
         bits,
+        mask,
     })
 }
 
@@ -126,6 +187,9 @@ pub(crate) fn stream<R: Read + Seek>(
         canon.extend(f.block_align.to_le_bytes());
         canon.extend(f.width.to_le_bytes());
         canon.extend(f.bits.to_le_bytes());
+        if let Some(mask) = f.mask {
+            canon.extend(mask.to_le_bytes());
+        }
         d.section(&canon);
     } else {
         // Compressed formats (ADPCM, MP3-in-WAV…) keep codec setup in the
@@ -158,12 +222,6 @@ pub(crate) fn pcm<R: Read + Seek>(
                     f.bits
                 )));
             }
-            out.begin(Spec {
-                sample_rate: f.sample_rate,
-                channels: f.channels,
-                bits: f.bits,
-                kind: Kind::Int,
-            });
             // Samples are left-justified in their container; shift down to the
             // significant bits so the canonical value is right-justified.
             let packed = Packed {
@@ -172,6 +230,13 @@ pub(crate) fn pcm<R: Read + Seek>(
                 unsigned: width == 1, // 8-bit WAV is unsigned
                 shift: width * 8 - f.bits as u32,
             };
+            let packed = packed.checked(src, l.data, f.block_align as usize)?;
+            out.begin(Spec {
+                sample_rate: f.sample_rate,
+                channels: f.channels,
+                bits: (width * 8 - packed.shift) as u16,
+                kind: Kind::Int,
+            });
             src.visit(l.data.0, l.data.1, f.block_align as usize, |bytes| {
                 out.push_packed(bytes, packed);
                 Ok(())

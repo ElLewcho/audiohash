@@ -9,6 +9,7 @@
 //! recording in a 20-bit FLAC.
 
 use crate::digest::Digest;
+use crate::source::Source;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -34,6 +35,50 @@ pub(crate) struct Packed {
     pub unsigned: bool,
     /// Container bits minus significant bits.
     pub shift: u32,
+}
+
+impl Packed {
+    /// Players decode the whole container, so if the bits below the
+    /// significant ones aren't all zero, they're part of the audio and the
+    /// header's bit depth is wrong. Then the whole container counts.
+    pub fn checked<R: std::io::Read + std::io::Seek>(
+        self,
+        src: &mut Source<R>,
+        (pos, len): (u64, u64),
+        block: usize,
+    ) -> crate::Result<Self> {
+        if self.shift == 0 {
+            return Ok(self);
+        }
+        let mask = (1u32 << self.shift) - 1;
+        let mut used = false;
+        src.visit(pos, len, block, |bytes| {
+            used = used
+                || bytes
+                    .chunks_exact(self.width)
+                    .any(|s| self.low(s) & mask != 0);
+            Ok(())
+        })?;
+        Ok(if used {
+            Self { shift: 0, ..self }
+        } else {
+            self
+        })
+    }
+
+    /// The low byte or bytes of a sample, enough to cover any shift.
+    fn low(&self, s: &[u8]) -> u32 {
+        let mut v = 0u32;
+        for i in 0..self.width {
+            let b = if self.little_endian {
+                s[i]
+            } else {
+                s[self.width - 1 - i]
+            };
+            v |= (b as u32) << (8 * i);
+        }
+        v
+    }
 }
 
 const FLUSH_AT: usize = 64 * 1024;

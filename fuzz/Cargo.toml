@@ -37,7 +37,8 @@ overflow-checks = true
 
 # The alac crate overflows on corrupt LPC parameters (a shift of 0). In a
 # release build that wraps and gives garbage samples from a broken packet,
-# which is fine; with overflow checks it panics and stops every fuzzer. Check
-# overflow everywhere else.
+# which is fine, so fuzz it the way it gets built for real. Check overflow
+# everywhere else. (Its other panics, like an assert on a bad LPC order, get
+# caught: see fuzz_targets/hash.rs.)
 [profile.release.package.alac]
 overflow-checks = false
