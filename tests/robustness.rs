@@ -33,13 +33,25 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     mp3.extend(apev2("k", "v"));
     mp3.extend(id3v1("t"));
 
-    let vorbis = ogg_bytes(&ogg_stream(1, &vorbis_packets(12, 1, "c"), 2, 900));
-    let opus = ogg_bytes(&ogg_stream(
-        2,
-        &opus_packets(12, 2, opus_head(312, -5), opus_tags(&["a=b"]), 100),
-        1,
-        700,
-    ));
+    // Ogg works out how long each packet is now, so the fake Vorbis needs a
+    // setup header it can read the modes from (two of them, then the framing
+    // bit), and the fake packets need real first bytes: long blocks for
+    // Vorbis and 20 ms frames for Opus, which is what the granules count.
+    let mut vp = vorbis_packets(12, 1, "c");
+    vp[2].0 = [
+        &b"\x05vorbis\xFF"[..],
+        &[1, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 1],
+    ]
+    .concat();
+    for (p, _) in &mut vp[3..] {
+        p[0] = (p[0] & 0xF8) | 0b110;
+    }
+    let vorbis = ogg_bytes(&ogg_stream(1, &vp, 2, 900));
+    let mut op = opus_packets(12, 2, opus_head(312, -5), opus_tags(&["a=b"]), 100);
+    for (p, _) in &mut op[2..] {
+        p[0] = 0xFC;
+    }
+    let opus = ogg_bytes(&ogg_stream(2, &op, 1, 700));
     let ogg_flac = ogg_bytes(&ogg_stream(3, &ogg_flac_packets(&p, "c"), 1, 900));
 
     let aac = mp4(
