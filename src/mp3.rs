@@ -1,0 +1,233 @@
+//! MPEG audio (layers I–III, MPEG-1/2/2.5).
+//!
+//! Stream mode hashes from the first real frame to the end of the audio,
+//! skipping ID3v2 at the front and ID3v1/APE/Lyrics3 at the back. The
+//! Xing/Info/VBRI header frame gets special treatment: see `info_frame_bytes`.
+
+use std::io::{self, Read, Seek};
+
+use crate::digest::Digest;
+use crate::source::Source;
+use crate::{Error, Result, tags};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    V1,
+    V2,
+    V25,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameHeader {
+    version: Version,
+    layer: u8,
+    protected: bool,
+    bitrate_kbps: u32,
+    sample_rate: u32,
+    padding: bool,
+    mono: bool,
+}
+
+const BITRATES: [[u32; 14]; 5] = [
+    [
+        32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+    ], // V1 L1
+    [
+        32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+    ], // V1 L2
+    [
+        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ], // V1 L3
+    [
+        32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+    ], // V2 L1
+    [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160], // V2 L2/L3
+];
+
+impl FrameHeader {
+    fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < 4 || b[0] != 0xFF || b[1] & 0xE0 != 0xE0 {
+            return None;
+        }
+        let version = match (b[1] >> 3) & 3 {
+            0 => Version::V25,
+            2 => Version::V2,
+            3 => Version::V1,
+            _ => return None,
+        };
+        let layer = match (b[1] >> 1) & 3 {
+            1 => 3,
+            2 => 2,
+            3 => 1,
+            _ => return None,
+        };
+        let index = (b[2] >> 4) as usize;
+        let rate_index = ((b[2] >> 2) & 3) as usize;
+        // Free-format (0) and bad (15) bitrates, reserved rate, reserved emphasis.
+        if index == 0 || index == 15 || rate_index == 3 || b[3] & 3 == 2 {
+            return None;
+        }
+        let row = match (version, layer) {
+            (Version::V1, 1) => 0,
+            (Version::V1, 2) => 1,
+            (Version::V1, _) => 2,
+            (_, 1) => 3,
+            _ => 4,
+        };
+        let sample_rate = match version {
+            Version::V1 => [44100, 48000, 32000][rate_index],
+            Version::V2 => [22050, 24000, 16000][rate_index],
+            Version::V25 => [11025, 12000, 8000][rate_index],
+        };
+        Some(Self {
+            version,
+            layer,
+            protected: b[1] & 1 == 0,
+            bitrate_kbps: BITRATES[row][index - 1],
+            sample_rate,
+            padding: b[2] & 2 != 0,
+            mono: b[3] >> 6 == 3,
+        })
+    }
+
+    fn frame_len(&self) -> u64 {
+        let bits_per_sec = self.bitrate_kbps as u64 * 1000;
+        let rate = self.sample_rate as u64;
+        let pad = self.padding as u64;
+        match self.layer {
+            1 => (12 * bits_per_sec / rate + pad) * 4,
+            3 if self.version != Version::V1 => 72 * bits_per_sec / rate + pad,
+            _ => 144 * bits_per_sec / rate + pad,
+        }
+    }
+
+    fn side_info_len(&self) -> usize {
+        match (self.version == Version::V1, self.mono) {
+            (true, false) => 32,
+            (true, true) | (false, false) => 17,
+            (false, true) => 9,
+        }
+    }
+
+    fn same_stream(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.layer == other.layer
+            && self.sample_rate == other.sample_rate
+    }
+}
+
+/// Find the first frame in `[start, end)` that is followed by another frame of
+/// the same stream (or by the end). Checking two frames in a row keeps random
+/// bytes that happen to start with `0xFFE` from counting as audio.
+pub(crate) fn find_first_frame<R: Read + Seek>(
+    src: &mut Source<R>,
+    start: u64,
+    end: u64,
+) -> io::Result<Option<(u64, FrameHeader)>> {
+    const WINDOW: usize = 64 * 1024;
+    let mut window = vec![0u8; WINDOW];
+    let n = src
+        .read_upto(start, &mut window)?
+        .min((end - start) as usize);
+
+    for i in 0..n.saturating_sub(3) {
+        let Some(h) = FrameHeader::parse(&window[i..i + 4]) else {
+            continue;
+        };
+        let pos = start + i as u64;
+        let next = pos + h.frame_len();
+        if next == end {
+            return Ok(Some((pos, h)));
+        }
+        if next + 4 > end {
+            continue;
+        }
+        let mut nb = [0u8; 4];
+        src.read_exact_at(next, &mut nb)?;
+        if FrameHeader::parse(&nb).is_some_and(|n| n.same_stream(&h)) {
+            return Ok(Some((pos, h)));
+        }
+    }
+    Ok(None)
+}
+
+/// The LAME extension that follows a Xing/Info header. Besides the gapless
+/// values kept here it holds ReplayGain fields and a CRC of the tag, which
+/// ReplayGain tools such as mp3gain rewrite in place.
+#[derive(Clone, Debug)]
+pub(crate) struct LameTag {
+    /// Samples of silence the encoder added at the start (for gapless playback).
+    pub delay: u16,
+    /// Samples of silence the encoder added at the end.
+    pub padding: u16,
+}
+
+/// A Xing/Info/VBRI header frame: a frame of silence the encoder writes first,
+/// carrying the frame count, a seek table and (for LAME) gapless info.
+#[derive(Clone, Debug)]
+pub(crate) struct InfoFrame {
+    pub lame: Option<LameTag>,
+}
+
+fn parse_info_frame(frame: &[u8], h: &FrameHeader) -> Option<InfoFrame> {
+    let at = 4 + if h.protected { 2 } else { 0 } + h.side_info_len();
+    if matches!(frame.get(at..at + 4), Some(b"Xing" | b"Info")) {
+        let flags = u32::from_be_bytes(frame.get(at + 4..at + 8)?.try_into().ok()?);
+        let mut p = at + 8;
+        for (bit, len) in [(1, 4), (2, 4), (4, 100), (8, 4)] {
+            if flags & bit != 0 {
+                p += len;
+            }
+        }
+        // The LAME tag starts with the encoder name, e.g. "LAME3.100".
+        let lame = frame
+            .get(p..p + 36)
+            .filter(|t| t[..4].iter().all(u8::is_ascii_alphanumeric))
+            .map(|t| LameTag {
+                delay: (t[21] as u16) << 4 | (t[22] as u16) >> 4,
+                padding: ((t[22] & 0x0F) as u16) << 8 | t[23] as u16,
+            });
+        return Some(InfoFrame { lame });
+    }
+    // Fraunhofer's VBRI header always sits 32 bytes after the frame header.
+    if frame.get(36..40) == Some(&b"VBRI"[..]) {
+        return Some(InfoFrame { lame: None });
+    }
+    None
+}
+
+/// What the Xing/Info/VBRI frame contributes to the stream hash. The result is
+/// hashed as its own length-prefixed section; a file with no info frame
+/// contributes an empty section.
+///
+/// The frame decodes to silence, so it's mostly bookkeeping: frame counts,
+/// a seek table, and ReplayGain fields that tools like mp3gain rewrite in
+/// place. Only LAME's encoder delay and padding change what a gapless player
+/// outputs, so they are the only part that counts. Frames without a LAME tag
+/// contribute nothing, which also makes a file hash the same whether or not
+/// the header frame was stripped.
+fn info_frame_bytes(info: &InfoFrame) -> Vec<u8> {
+    match &info.lame {
+        Some(lame) => [lame.delay.to_le_bytes(), lame.padding.to_le_bytes()].concat(),
+        None => Vec::new(),
+    }
+}
+
+pub(crate) fn stream<R: Read + Seek>(
+    src: &mut Source<R>,
+    start: u64,
+    d: &mut Digest,
+) -> Result<()> {
+    let end = tags::trailing_tags_start(src, start, src.len())?;
+    let (first, h) = find_first_frame(src, start, end)?
+        .ok_or_else(|| Error::Malformed("no MPEG audio frames found".into()))?;
+    let len = h.frame_len().min(end - first);
+    let frame = src.read_vec(first, len)?;
+
+    let (info, audio_start) = match parse_info_frame(&frame, &h) {
+        Some(info) => (info_frame_bytes(&info), first + len),
+        None => (Vec::new(), first),
+    };
+    d.section(&info);
+    src.section(audio_start, end - audio_start, d)
+}

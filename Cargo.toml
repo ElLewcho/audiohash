@@ -1,0 +1,14 @@
+[package]
+name = "audiohash"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Metadata-independent audio hashing: hash the audio, not the tags"
+license = "MIT OR Apache-2.0"
+keywords = ["audio", "hash", "duplicate", "flac", "mp3"]
+categories = ["multimedia::audio", "algorithms"]
+
+[dependencies]
+blake3 = "1"
+sha2 = "0.10"
+claxon = "0.4"
