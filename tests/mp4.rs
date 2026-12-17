@@ -705,23 +705,29 @@ fn overlapping_chunks_are_malformed() {
     assert_ne!(stream(&two), stream(&movie(&[alac_trak(&p)])));
 }
 
-/// F-15: stts is the timeline the edit list is measured on, so it counts.
+/// F-15: stts is the timeline the edit list is measured on, so it counts
+/// when there's an edit list that isn't a no-op.
 #[test]
-fn stts_counts() {
+fn stts_counts_under_an_edit_list() {
     let p = pcm(2, 44100, 16, 256 * 200, 34);
-    let make = |delta: u32, edits: Vec<(u32, i32)>| {
+    let make = |stts: Vec<(u32, u32)>, edits: Vec<(u32, i32)>| {
         let mut t = alac_trak(&p);
-        t.stts = vec![(200, delta)];
+        t.stts = stts;
         t.edits = edits;
         movie(&[t])
     };
     // Skip 2112 ticks and play 500 ms: with 1024-tick packets that starts
     // somewhere else entirely.
     assert_ne!(
-        stream(&make(256, vec![(500, 2112)])),
-        stream(&make(1024, vec![(500, 2112)]))
+        stream(&make(vec![(200, 256)], vec![(500, 2112)])),
+        stream(&make(vec![(200, 1024)], vec![(500, 2112)]))
     );
-    assert_ne!(stream(&make(256, vec![])), stream(&make(1024, vec![])));
+
+    // With no edit list the timing doesn't change what's played, so a remux
+    // that rewrites it (like the last sample's duration) doesn't count.
+    let plain = stream(&make(vec![(200, 256)], vec![]));
+    assert_eq!(plain, stream(&make(vec![(200, 1024)], vec![])));
+    assert_eq!(plain, stream(&make(vec![(199, 256), (1, 100)], vec![])));
 }
 
 /// F-15: the same timing split into runs differently is the same timing.
@@ -847,4 +853,59 @@ fn second_codec_config_box_is_malformed() {
     let f = movie(&[trak(entry, alac_packets(&p, 256), 44100, 256)]);
     assert_malformed(&f, Mode::Stream);
     assert_malformed(&f, Mode::Pcm);
+
+    // And for chan.
+    let mut two_chans = bx(b"alac", &cookie);
+    two_chans.extend(chan(STEREO));
+    two_chans.extend(chan(STEREO));
+    let entry = sample_entry(b"alac", 2, 16, 44100, b"appl", &two_chans);
+    let f = movie(&[trak(entry, alac_packets(&p, 256), 44100, 256)]);
+    assert_malformed(&f, Mode::Stream);
+}
+
+/// Core Audio layout tags are the layout number in the top 16 bits and the
+/// channel count in the bottom 16: 101 is stereo, 102 stereo headphones.
+const STEREO: u32 = (101 << 16) | 2;
+const HEADPHONES: u32 = (102 << 16) | 2;
+
+/// A `chan` box with a layout tag and no channel descriptions.
+fn chan(tag: u32) -> Vec<u8> {
+    let mut b = tag.to_be_bytes().to_vec();
+    b.extend(0u32.to_be_bytes()); // channel bitmap
+    b.extend(0u32.to_be_bytes()); // number of descriptions
+    full_box(b"chan", &b)
+}
+
+/// The speaker layout counts in stream mode, like the WAV channel mask and
+/// AIFF's CHAN chunk. PCM mode compares samples, not speakers.
+#[test]
+fn channel_layout_counts() {
+    let p = pcm(2, 44100, 16, 256 * 40, 39);
+    let alac_with = |extra: &[u8]| {
+        let mut cookie = vec![0u8; 4];
+        cookie.extend(alac_cookie(&p, 256));
+        let mut children = bx(b"alac", &cookie);
+        children.extend(extra);
+        let entry = sample_entry(b"alac", 2, 16, 44100, b"appl", &children);
+        movie(&[trak(entry, alac_packets(&p, 256), 44100, 256)])
+    };
+    let none = alac_with(&[]);
+    let stereo = alac_with(&chan(STEREO));
+    let headphones = alac_with(&chan(HEADPHONES));
+    assert_ne!(stream(&none), stream(&stereo));
+    assert_ne!(stream(&stereo), stream(&headphones));
+    assert_eq!(h(&none, Mode::Pcm), h(&stereo, Mode::Pcm));
+    assert_eq!(h(&stereo, Mode::Pcm), h(&headphones, Mode::Pcm));
+
+    // AAC, with chan inside a QuickTime wave box.
+    let aac_movie = |entry: Vec<u8>| movie(&[trak(entry, aac_samples(20, 1), 44100, 1024)]);
+    let mut wave = bx(b"frma", b"mp4a");
+    wave.extend(bx(b"mp4a", &[0u8; 4]));
+    wave.extend(esds(&[0x12, 0x10], 128_000, 1));
+    wave.extend(chan(STEREO));
+    wave.extend([0u8; 8]); // terminator
+    assert_ne!(
+        stream(&aac_movie(quicktime_aac_entry(&wave, &[]))),
+        stream(&aac_movie(quicktime_aac_entry(&wave_with(1), &[])))
+    );
 }
