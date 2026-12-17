@@ -6,11 +6,11 @@
 //!
 //! - the codec and its decoder setup: AAC's AudioSpecificConfig, ALAC's
 //!   decoding parameters, Opus's `dOps`, FLAC's STREAMINFO essentials;
+//! - the `chan` speaker layout, if there is one;
 //! - the edit list, which is where MP4 keeps gapless start and end trimming,
 //!   converted to the track's own timescale so a remux that changes the movie
-//!   timescale doesn't count;
-//! - the sample durations from `stts`, as runs, because that's the timeline
-//!   the edit list is measured on;
+//!   timescale doesn't count. Unless it's a no-op, the sample durations from
+//!   `stts` go with it, because that's the timeline it's measured on;
 //! - the size of every sample (run-length coded) and the sample bytes, read
 //!   through the sample tables in decode order.
 //!
@@ -519,6 +519,11 @@ fn codec_header<R: Read + Seek>(src: &mut Source<R>, entry: Atom) -> Result<Vec<
 /// "Everything" is the stts sum. If stts doesn't cover exactly the `samples`
 /// there are, players have to guess the timing of the rest, so a full-length
 /// edit isn't clearly a no-op and it gets hashed.
+///
+/// A list that counts goes in as its edit count, the edits, then the stts
+/// runs they're measured on. Without an edit list on top, the timing doesn't
+/// change what's played, and a remux that rewrites the last sample's duration
+/// shouldn't change the hash.
 fn gapless(movie_timescale: u32, t: &Track, samples: u64) -> Vec<u8> {
     // movie() has already refused an edit list with a zero timescale.
     let to_media = |d: u64| d as u128 * t.timescale as u128 / movie_timescale.max(1) as u128;
@@ -537,13 +542,26 @@ fn gapless(movie_timescale: u32, t: &Track, samples: u64) -> Vec<u8> {
     if trivial {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(t.edits.len() * 20);
+    let mut out = Vec::with_capacity(4 + t.edits.len() * 20 + t.timing.len() * 12);
+    // elst's own count is a u32, so this can't truncate.
+    out.extend((t.edits.len() as u32).to_le_bytes());
     for e in &t.edits {
         out.extend(e.media_time.to_le_bytes());
         out.extend((to_media(e.duration).min(u64::MAX as u128) as u64).to_le_bytes());
         out.extend(e.rate.to_le_bytes());
     }
+    for &(n, delta) in &t.timing {
+        out.extend(n.to_le_bytes());
+        out.extend(delta.to_le_bytes());
+    }
     out
+}
+
+/// The `chan` box (speaker layout), straight in the sample entry or inside
+/// `wave`. A second one is `Malformed`, like any other config box.
+fn channel_layout<R: Read + Seek>(src: &mut Source<R>, entry: Atom) -> Result<Option<Atom>> {
+    let children = entry_children(src, entry)?;
+    config(src, &children, b"chan")
 }
 
 enum Sizes {
@@ -740,15 +758,15 @@ pub(crate) fn stream<R: Read + Seek>(
     let all = all_samples(src, &m.tracks)?;
     for (t, s) in m.tracks.iter().zip(&all) {
         d.section(&codec_header(src, t.entry)?);
-        d.section(&gapless(m.timescale, t, s.count));
-
-        // Sample durations, which is the timeline the edit list sits on.
-        let mut timing = Vec::with_capacity(t.timing.len() * 12);
-        for &(n, delta) in &t.timing {
-            timing.extend(n.to_le_bytes());
-            timing.extend(delta.to_le_bytes());
+        // The speaker layout only goes in when there is one, so files without
+        // it hash as they always have. It's marked with an all-ones length,
+        // which no real section can have, so it can't be mistaken for the
+        // edit list section that comes next otherwise.
+        if let Some(chan) = channel_layout(src, t.entry)? {
+            d.update(&u64::MAX.to_le_bytes());
+            src.section(chan.body, chan.len(), d)?;
         }
-        d.section(&timing);
+        d.section(&gapless(m.timescale, t, s.count));
 
         // Sample sizes as runs of (size, count), so a fixed-size table and a
         // full table listing the same sizes hash the same.
