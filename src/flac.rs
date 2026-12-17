@@ -151,11 +151,17 @@ pub(crate) fn pcm<R: Read + Seek>(
     out: &mut PcmWriter,
 ) -> Result<()> {
     let l = layout(src, start)?;
-    // Stop the decoder at the end of the audio, so a trailing ID3v1 tag isn't
-    // mistaken for a broken frame.
-    let end = l.audio.0 + l.audio.1;
-    let reader = src.reader_at(start)?.take(end - start);
-    decode(reader, out)
+    if l.streaminfo.1 < 34 {
+        return Err(Error::Malformed("FLAC STREAMINFO is too short".into()));
+    }
+    let streaminfo = src.read_vec(l.streaminfo.0, 34)?;
+    // The decoder only gets STREAMINFO and the frames, never the file's own
+    // metadata blocks. Those don't change the samples, and claxon refuses
+    // some real files over them (a Vorbis comment block over 10 MiB, from
+    // cover art stuffed into the tags). Stopping at the end of the audio
+    // means a trailing ID3v1 tag isn't mistaken for a broken frame.
+    let frames = src.reader_at(l.audio.0)?.take(l.audio.1);
+    decode_with(&streaminfo, frames, out)
 }
 
 /// Decode FLAC frames that live in another container (Ogg, MP4). `frames`
@@ -165,27 +171,33 @@ pub(crate) fn decode_frames(
     frames: impl FnMut() -> Result<Option<Vec<u8>>>,
     out: &mut PcmWriter,
 ) -> Result<()> {
+    let chunks = Chunks {
+        current: io::Cursor::new(Vec::new()),
+        next: frames,
+    };
+    decode_with(streaminfo, chunks, out)
+}
+
+/// Decode `frames` as if they followed a native FLAC header holding only
+/// `streaminfo`.
+fn decode_with(streaminfo: &[u8], frames: impl Read, out: &mut PcmWriter) -> Result<()> {
     if streaminfo.len() < 34 {
         return Err(Error::Malformed("FLAC STREAMINFO is too short".into()));
     }
-    // Rebuild the start of a native FLAC file: marker, then STREAMINFO as the
-    // only (and so last) metadata block.
+    // The start of a native FLAC file: marker, then STREAMINFO as the only
+    // (and so last) metadata block.
     let mut head = b"fLaC\x80\x00\x00\x22".to_vec();
     head.extend_from_slice(&streaminfo[..34]);
-    let reader = Chain {
-        current: io::Cursor::new(head),
-        next: frames,
-    };
-    decode(reader, out)
+    decode(io::Cursor::new(head).chain(frames), out)
 }
 
 /// A reader that pulls its bytes from a closure, one chunk at a time.
-struct Chain<F> {
+struct Chunks<F> {
     current: io::Cursor<Vec<u8>>,
     next: F,
 }
 
-impl<F: FnMut() -> Result<Option<Vec<u8>>>> Read for Chain<F> {
+impl<F: FnMut() -> Result<Option<Vec<u8>>>> Read for Chunks<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let n = self.current.read(buf)?;

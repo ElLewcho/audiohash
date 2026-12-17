@@ -79,3 +79,37 @@ fn serde_uses_the_string_form() {
     assert_eq!(back, hash);
     assert!(serde_json::from_str::<AudioHash>("\"nope\"").is_err());
 }
+
+/// A reader that panics part way through, standing in for a decoder bug.
+struct Explodes(std::io::Cursor<Vec<u8>>);
+
+impl std::io::Read for Explodes {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if self.0.position() > 100 {
+            panic!("boom");
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Explodes {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+#[test]
+fn a_panic_inside_comes_back_as_an_error() {
+    let bytes = wav(&pcm(2, 44100, 16, 3000, 5), WavOpts::default());
+    for mode in [Mode::File, Mode::Stream, Mode::Pcm] {
+        let r = audiohash::hash_reader(
+            Explodes(std::io::Cursor::new(bytes.clone())),
+            Options::new().mode(mode),
+        );
+        match r {
+            Err(audiohash::Error::Malformed(m)) => assert!(m.contains("boom"), "{m}"),
+            other => panic!("{mode}: {other:?}"),
+        }
+    }
+}

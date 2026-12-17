@@ -391,7 +391,27 @@ pub fn hash_bytes(bytes: &[u8], options: Options) -> Result<AudioHash> {
 /// Seeking is needed because the audio isn't always where a straight read
 /// would find it: MP4 keeps its index at the end, and tags get stripped from
 /// both ends.
+///
+/// Files come from anywhere, so this never panics on a bad one. If a decoder
+/// (or audiohash itself) panics part way through, you get
+/// [`Error::Malformed`] back instead. The panic message still goes through
+/// the panic hook, so it shows up on stderr unless you've set your own hook.
+/// None of this works if your build uses `panic = "abort"`.
 pub fn hash_reader<R: Read + Seek>(reader: R, options: Options) -> Result<AudioHash> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hash_inner(reader, options)))
+        .unwrap_or_else(|payload| {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            Err(Error::Malformed(format!(
+                "this file hit a bug in audiohash or one of its decoders ({msg}), which is worth reporting"
+            )))
+        })
+}
+
+fn hash_inner<R: Read + Seek>(reader: R, options: Options) -> Result<AudioHash> {
     let mut src = Source::new(reader)?;
     let mut digest = Digest::new(options.algorithm);
 

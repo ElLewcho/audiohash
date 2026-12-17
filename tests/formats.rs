@@ -104,3 +104,22 @@ fn flac_sample_rate_counts() {
     assert_ne!(h(&a, Mode::Stream), h(&b, Mode::Stream));
     assert_ne!(h(&a, Mode::Pcm), h(&b, Mode::Pcm));
 }
+
+#[test]
+fn flac_with_huge_comment_block_still_decodes() {
+    // Some taggers stuff base64 cover art into the Vorbis comments. claxon
+    // won't read a comment block over 10 MiB, so PCM mode mustn't hand it one.
+    let p = pcm(2, 44100, 16, 256, 9);
+    let art = "METADATA_BLOCK_PICTURE=".to_string() + &"A".repeat(11 * 1024 * 1024);
+    let blocks = [(4u8, vorbis_comment(&art))];
+    let big = flac(
+        &p,
+        FlacOpts {
+            blocks: &blocks,
+            ..Default::default()
+        },
+    );
+    let plain = flac(&p, FlacOpts::default());
+    assert_eq!(h(&big, Mode::Stream), h(&plain, Mode::Stream));
+    assert_eq!(h(&big, Mode::Pcm), h(&plain, Mode::Pcm));
+}

@@ -155,7 +155,7 @@ Before this release I ran the long fuzz pass (about 17 million broken files) and
 
 - Pure Rust with no `unsafe`, and no FFmpeg. FLAC decoding comes from [claxon](https://crates.io/crates/claxon) and ALAC from [alac](https://crates.io/crates/alac).
 - It reads in 64 KiB chunks, so a huge file doesn't need a huge amount of memory.
-- It treats every file as possibly broken or hostile. Sizes get checked against the real file length before anything's allocated, and if a decoder panics on a bad packet, that comes back as `Error::Malformed` and doesn't take your program down.
+- It treats every file as possibly broken or hostile. Sizes get checked against the real file length before anything's allocated, and if anything panics on a bad file, a decoder or my own code, that comes back as `Error::Malformed` and doesn't take your program down. That needs the default `panic = "unwind"`.
 - It needs Rust 1.85 or later.
 
 ## Licence
