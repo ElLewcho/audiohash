@@ -126,7 +126,7 @@ Before the first release I had the code audited for ways to make two files that 
 
 ## Hashes you can store
 
-Hashes are meant to live in a database, so they need to stay put. Every one starts with `ah1`, the version of what goes into it. If that ever changes, the prefix changes too, so old hashes won't quietly stop matching.
+Hashes are meant to live in a database, so they need to stay put. Every one starts with `ah1`, the version of what goes into it. If that ever changes, the prefix changes too, so old hashes won't quietly stop matching. New formats, and files that give an error today, can still be added later without moving any hash that already works. `tests/pinned.rs` checks the exact hash of one file of each kind, so a change can't get in by accident.
 
 - Stream mode hashes a label (`audiohash/1/stream/<format>`), then each piece that matters with its length in front, so two pieces can't run into each other.
 - PCM mode boils everything down to the sample rate, channel count, real bit depth, whether the samples are integers or floats, then the samples. Integers go in as right-justified little-endian `i32`, and floats as their own bits. That's why a 20-bit recording in 24-bit WAV slots matches the same recording as a 20-bit FLAC. If the bits below the real bit depth aren't all zero, though, players hear them, so then the whole container counts. Bit depth and sample rate count as part of the audio, so a 16-bit and a 24-bit copy won't match.
@@ -157,6 +157,7 @@ PCM mode is slower because it's decoding. WAV does about 400 MB a second, and FL
 
 - The test files are built byte by byte in `tests/common`, so there are no binary fixtures and every field is known.
 - `tests/robustness.rs` breaks a valid file of every kind in hundreds of ways and checks nothing panics or hangs. A short pass runs with every `cargo test`. For a long one, run `AUDIOHASH_FUZZ_ITERS=200000 cargo test --release --test robustness`.
+- `tests/pinned.rs` checks exact `ah1` hashes for one file of each kind. If one moves, the format's changed.
 - `tests/hostile.rs` (and parts of `tests/mp4.rs` and `tests/ogg.rs`) holds files built to fool the hash, from the pre-release audit.
 - `fuzz/` has cargo-fuzz targets for nightly.
 - `tests/corpus.rs` runs against a folder of real music. It retags each file in memory, checks the hash holds, and checks truncated copies don't panic. It never writes to the files: `AUDIOHASH_CORPUS=~/Music cargo test --release --test corpus -- --ignored --nocapture`.
